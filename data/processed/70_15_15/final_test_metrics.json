@@ -1,0 +1,23 @@
+{
+    "accuracy": 0.9883720930232558,
+    "precision": 1.0,
+    "recall": 0.96875,
+    "f1_score": 0.9841269841269841,
+    "roc_auc": 0.9994212962962963,
+    "confusion_matrix": [
+        [
+            54,
+            0
+        ],
+        [
+            1,
+            31
+        ]
+    ],
+    "best_taguchi_config": {
+        "hidden_neurons": 10,
+        "activation": "relu",
+        "learning_rate_init": 0.001,
+        "alpha": 0.0001
+    }
+}
