@@ -1500,10 +1500,8 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
 
 
 
-
-
-# ==========================================================================
-# PART C — ISPY2 PIPELINE
+#========
+#  PART C — ISPY2 PIPELINE
 # ==========================================================================
 
 ISPY2_DATA_CANDIDATES = [
@@ -1511,7 +1509,6 @@ ISPY2_DATA_CANDIDATES = [
     PROJECT_ROOT / "data" / "ISPY2-Imaging-Cohort-1-Clinical-Data.csv",
     Path.cwd() / "ISPY2-Imaging-Cohort-1-Clinical-Data.csv",
 ]
-
 ISPY2_OUTPUT_DIR = PROJECT_ROOT / "data" / "processed" / "ispy2"
 ISPY2_FIG_DIR = PROJECT_ROOT / "reports" / "figures_ispy2"
 ISPY2_MODEL_DIR = PROJECT_ROOT / "models"
@@ -1523,11 +1520,9 @@ def find_ispy2_data_path(path=None):
         if candidate.exists():
             return candidate
         raise FileNotFoundError(f"ISPY2 dataset not found: {candidate}")
-
     for candidate in ISPY2_DATA_CANDIDATES:
         if candidate.exists():
             return candidate
-
     raise FileNotFoundError(
         "ISPY2 CSV not found. Place "
         "'ISPY2-Imaging-Cohort-1-Clinical-Data.csv' in data/raw "
@@ -1537,307 +1532,184 @@ def find_ispy2_data_path(path=None):
 
 def _ispy2_target(series):
     values = series.astype(str).str.strip().str.lower()
-
     mapping = {
         "1": 1, "1.0": 1, "yes": 1, "true": 1, "pcr": 1,
         "0": 0, "0.0": 0, "no": 0, "false": 0, "non-pcr": 0,
     }
-
     target = values.map(mapping)
-
     if target.isna().any():
         unknown = sorted(values[target.isna()].unique().tolist())
         raise ValueError(f"Unexpected values in pCR target: {unknown}")
-
     return target.astype(int)
 
 
 def _ispy2_make_preprocessor(X):
-    categorical = X.select_dtypes(
-        include=["object", "category", "bool"]
-    ).columns.tolist()
-
+    categorical = X.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
     numeric = [c for c in X.columns if c not in categorical]
 
     numeric_pipe = Pipeline([
         ("imputer", SimpleImputer(strategy="median")),
         ("scaler", StandardScaler()),
     ])
-
     categorical_pipe = Pipeline([
         ("imputer", SimpleImputer(strategy="most_frequent")),
         ("onehot", OneHotEncoder(handle_unknown="ignore")),
     ])
-
     transformer = ColumnTransformer([
         ("numeric", numeric_pipe, numeric),
         ("categorical", categorical_pipe, categorical),
     ], sparse_threshold=0.0)
-
     return transformer, numeric, categorical
 
 
 def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
     """
     ISPY2 clinical classification: predict pCR from baseline clinical fields.
-
-    Patient_ID and Arm are excluded to avoid identifier leakage and
-    potential treatment-assignment leakage.
+    Patient_ID and Arm are excluded. Arm is excluded by default because it
+    represents treatment assignment and may create target leakage depending
+    on the intended prediction time.
     """
 
-    import mlflow
-
-    from sklearn.metrics import (
-        accuracy_score,
-        balanced_accuracy_score,
-        precision_score,
-        recall_score,
-        f1_score,
-        fbeta_score,
-        roc_auc_score,
-        average_precision_score,
-        matthews_corrcoef,
-        confusion_matrix,
-        classification_report,
-        make_scorer,
-    )
+    if use_mlflow:
+        import mlflow
 
     output_dir = ISPY2_OUTPUT_DIR
     fig_dir = ISPY2_FIG_DIR
     model_dir = ISPY2_MODEL_DIR
-
     for folder in (output_dir, fig_dir, model_dir):
         folder.mkdir(parents=True, exist_ok=True)
 
-    # ------------------------------------------------------------------
-    # 1. LOAD DATA
-    # ------------------------------------------------------------------
-
     path = find_ispy2_data_path(data_path)
     df = pd.read_csv(path)
-
-    if "pCR" not in df.columns:
-        raise ValueError("Missing required ISPY2 column: pCR")
+    required = {"pCR"}
+    missing_required = required - set(df.columns)
+    if missing_required:
+        raise ValueError(f"Missing required ISPY2 columns: {sorted(missing_required)}")
 
     if len(df) < 30:
         raise ValueError(f"ISPY2 dataset is unexpectedly small: {df.shape}")
 
     df = df.dropna(subset=["pCR"]).copy()
-
     y = _ispy2_target(df["pCR"])
-
-    excluded = [
-        c for c in ["Patient_ID", "Arm", "pCR"]
-        if c in df.columns
-    ]
-
+    excluded = [c for c in ["Patient_ID", "Arm", "pCR"] if c in df.columns]
     X = df.drop(columns=excluded).copy()
 
+    # Treat clinical categorical fields as categories even if stored as numbers.
+    # Convert pandas nullable values (pd.NA) to numpy.nan: sklearn imputers
+    # expect a consistent missing-value marker for object/categorical columns.
     categorical_fields = [
-        "HR", "HER2", "MP", "Race",
-        "menopausal_status", "ethnicity"
+        "HR", "HER2", "MP", "Race", "menopausal_status", "ethnicity"
     ]
-
     for col in categorical_fields:
         if col in X.columns:
             values = X[col].astype(object)
             X[col] = values.where(pd.notna(values), np.nan)
+            X[col] = X[col].replace({
+                "": np.nan, " ": np.nan, "NA": np.nan, "N/A": np.nan,
+                "nan": np.nan, "None": np.nan
+            })
 
-    for col in X.select_dtypes(
-        include=["object", "category"]
-    ).columns:
-
+    # Normalize missing values in every remaining object column as well.
+    for col in X.select_dtypes(include=["object", "category"]).columns:
         values = X[col].astype(object)
-
         values = values.replace({
-            "": np.nan,
-            " ": np.nan,
-            "NA": np.nan,
-            "N/A": np.nan,
-            "nan": np.nan,
-            "None": np.nan,
+            "": np.nan, " ": np.nan, "NA": np.nan, "N/A": np.nan,
+            "nan": np.nan, "None": np.nan
         })
-
         X[col] = values.where(pd.notna(values), np.nan)
 
     if X.shape[1] == 0:
-        raise ValueError("No predictor columns remain.")
-
+        raise ValueError("No predictor columns remain after excluding identifiers and target.")
     if y.nunique() != 2:
-        raise ValueError(
-            f"pCR must contain two classes: {y.value_counts().to_dict()}"
-        )
+        raise ValueError(f"pCR must contain two classes; found {y.value_counts().to_dict()}")
 
     print("\n" + "=" * 70)
     print("RUNNING ISPY2 PIPELINE — pCR CLASSIFICATION")
     print("=" * 70)
-
     print("Dataset:", path)
     print("Shape:", df.shape)
     print("Predictors:", list(X.columns))
     print("Excluded columns:", excluded)
     print("Class distribution:")
-    print(
-        y.value_counts().sort_index().rename(
-            index={0: "No pCR", 1: "pCR"}
-        )
-    )
+    print(y.value_counts().sort_index().rename(index={0: "No pCR", 1: "pCR"}))
     print("Missing values:", int(X.isna().sum().sum()))
 
-    # ------------------------------------------------------------------
-    # 2. TRAIN / TEST SPLIT
-    # ------------------------------------------------------------------
-
     X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=0.20,
-        random_state=42,
-        stratify=y,
+        X, y, test_size=0.20, random_state=42, stratify=y
     )
+    preprocessor, numeric_cols, categorical_cols = _ispy2_make_preprocessor(X_train)
 
-    preprocessor, numeric_cols, categorical_cols = (
-        _ispy2_make_preprocessor(X_train)
-    )
-
-    # ------------------------------------------------------------------
-    # 3. DEFINE MODELS
-    # ------------------------------------------------------------------
-
+    # Six models are compared ONLY for ISPY2, as requested.
     model_specs = {
-        "LogisticRegression": LogisticRegression(
-            max_iter=3000,
-            class_weight="balanced",
-            random_state=42,
-        ),
-
-        "KNN": KNeighborsClassifier(
-            n_neighbors=5,
-            weights="distance",
-        ),
-
-        "SVM_RBF": SVC(
-            kernel="rbf",
-            probability=True,
-            class_weight="balanced",
-            random_state=42,
-        ),
-
-        "DecisionTree": DecisionTreeClassifier(
-            class_weight="balanced",
-            min_samples_leaf=3,
-            random_state=42,
-        ),
-
+        "LogisticRegression": LogisticRegression(max_iter=3000, class_weight="balanced"),
+        "KNN": KNeighborsClassifier(n_neighbors=5),
+        "SVM_RBF": SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42),
+        "DecisionTree": DecisionTreeClassifier(class_weight="balanced", random_state=42),
         "RandomForest": RandomForestClassifier(
-            n_estimators=300,
-            class_weight="balanced_subsample",
-            min_samples_leaf=2,
-            random_state=42,
-            n_jobs=1,
+            n_estimators=300, class_weight="balanced", random_state=42, n_jobs=-1
         ),
-
         "ANN_MLP": MLPClassifier(
-            hidden_layer_sizes=(32, 16),
-            max_iter=2000,
-            early_stopping=True,
-            random_state=42,
+            hidden_layer_sizes=(32, 16), max_iter=1500, early_stopping=True,
+            random_state=42
         ),
     }
 
-    # ------------------------------------------------------------------
-    # 4. CROSS-VALIDATION MODEL COMPARISON
-    # ------------------------------------------------------------------
-
     cv_splits = 3 if fast else 5
     cv_repeats = 1 if fast else 3
-
     cv = RepeatedStratifiedKFold(
-        n_splits=cv_splits,
-        n_repeats=cv_repeats,
-        random_state=42,
+        n_splits=cv_splits, n_repeats=cv_repeats, random_state=42
     )
-
     scoring = {
         "accuracy": "accuracy",
-        "precision": make_scorer(
-            precision_score, zero_division=0
-        ),
-        "recall": make_scorer(
-            recall_score, zero_division=0
-        ),
-        "f1": make_scorer(
-            f1_score, zero_division=0
-        ),
+        "precision": make_scorer(precision_score, zero_division=0),
+        "recall": make_scorer(recall_score, zero_division=0),
+        "f1": make_scorer(f1_score, zero_division=0),
         "roc_auc": "roc_auc",
         "average_precision": "average_precision",
         "balanced_accuracy": "balanced_accuracy",
     }
 
     rows = []
-
+    fitted_models = {}
     print("\nCROSS-VALIDATION")
-
     for name, estimator in model_specs.items():
-
         pipe = Pipeline([
             ("preprocessor", clone(preprocessor)),
-            ("classifier", clone(estimator)),
+            ("classifier", estimator),
         ])
-
         result = cross_validate(
-            pipe,
-            X_train,
-            y_train,
-            cv=cv,
-            scoring=scoring,
-            n_jobs=1,
-            error_score="raise",
+            pipe, X_train, y_train, cv=cv, scoring=scoring,
+            n_jobs=1, error_score="raise"
         )
-
         row = {"model": name}
-
         for metric in scoring:
             values = result[f"test_{metric}"]
             row[metric] = float(np.mean(values))
             row[f"{metric}_std"] = float(np.std(values))
-
         rows.append(row)
-
         print(
-            f"{name:<22} "
-            f"F1={row['f1']:.3f} "
-            f"Recall={row['recall']:.3f} "
-            f"AUC={row['roc_auc']:.3f} "
+            f"{name:<22} F1={row['f1']:.3f} "
+            f"Recall={row['recall']:.3f} AUC={row['roc_auc']:.3f} "
             f"AP={row['average_precision']:.3f}"
         )
 
     cv_results = pd.DataFrame(rows).sort_values(
-        ["f1", "average_precision", "roc_auc"],
-        ascending=False,
+        ["f1", "roc_auc", "average_precision"], ascending=False
     ).reset_index(drop=True)
-
     best_name = cv_results.iloc[0]["model"]
-
-    print("\nBEST MODEL:", best_name)
-
-    # ------------------------------------------------------------------
-    # 5. SELECTED MODEL
-    # ------------------------------------------------------------------
-
     final_model = Pipeline([
         ("preprocessor", clone(preprocessor)),
         ("classifier", clone(model_specs[best_name])),
     ])
+    final_model.fit(X_train, y_train)
 
-    # ------------------------------------------------------------------
-    # 6. OOF PROBABILITIES — TRAINING DATA ONLY
-    # ------------------------------------------------------------------
-
+    # --------------------------------------------------
+    # OPTIMISATION DU SEUIL AVEC OUT-OF-FOLD PREDICTIONS
+    # --------------------------------------------------
     threshold_cv = StratifiedKFold(
         n_splits=5,
         shuffle=True,
-        random_state=123,
+        random_state=42
     )
 
     oof_probabilities = cross_val_predict(
@@ -1846,477 +1718,199 @@ def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
         y_train,
         cv=threshold_cv,
         method="predict_proba",
-        n_jobs=1,
+        n_jobs=1
     )[:, 1]
 
-    # ------------------------------------------------------------------
-    # 7. THRESHOLD OPTIMIZATION
-    # Objective: maximize MCC while monitoring both classes.
-    # The test set is NOT used for threshold selection.
-    # ------------------------------------------------------------------
-
     threshold_rows = []
-
-    for threshold in np.arange(0.05, 0.96, 0.01):
-
-        oof_pred = (
-            oof_probabilities >= threshold
-        ).astype(int)
-
-        tn, fp, fn, tp = confusion_matrix(
-            y_train,
-            oof_pred,
-            labels=[0, 1],
-        ).ravel()
-
-        specificity = (
-            tn / (tn + fp) if (tn + fp) > 0 else 0.0
-        )
-
+    for threshold in np.arange(0.05, 0.96, 0.05):
+        oof_predictions = (oof_probabilities >= threshold).astype(int)
         threshold_rows.append({
-            "threshold": float(round(threshold, 2)),
-
-            "precision": precision_score(
-                y_train, oof_pred, zero_division=0
-            ),
-
-            "recall": recall_score(
-                y_train, oof_pred, zero_division=0
-            ),
-
-            "specificity": specificity,
-
-            "f1": f1_score(
-                y_train, oof_pred, zero_division=0
-            ),
-
-            "f2": fbeta_score(
-                y_train, oof_pred, beta=2, zero_division=0
-            ),
-
-            "balanced_accuracy": balanced_accuracy_score(
-                y_train, oof_pred
-            ),
-
-            "mcc": matthews_corrcoef(
-                y_train, oof_pred
-            ),
+            "threshold": round(float(threshold), 2),
+            "precision": precision_score(y_train, oof_predictions, zero_division=0),
+            "recall": recall_score(y_train, oof_predictions, zero_division=0),
+            "f1": f1_score(y_train, oof_predictions, zero_division=0)
         })
 
     threshold_table = pd.DataFrame(threshold_rows)
+    best_idx = threshold_table["f1"].idxmax()
+    best_threshold = float(threshold_table.loc[best_idx, "threshold"])
 
-    # Select threshold with the highest MCC.
-    # In case of a tie, prefer the threshold with higher specificity.
-    best_mcc = threshold_table["mcc"].max()
+    print("\nOPTIMIZED DECISION THRESHOLD")
+    print(f"Best threshold (OOF): {best_threshold:.2f}")
+    print(threshold_table.to_string(index=False))
 
-    candidates = threshold_table[
-        np.isclose(threshold_table["mcc"], best_mcc)
-    ].copy()
-
-    candidates = candidates.sort_values(
-        ["specificity", "balanced_accuracy", "threshold"],
-        ascending=False,
-    )
-
-    decision_threshold = float(
-        candidates.iloc[0]["threshold"]
-    )
-
-    threshold_table["selected"] = np.isclose(
-        threshold_table["threshold"],
-        decision_threshold,
-    )
-
-    print("\nTHRESHOLD OPTIMIZATION")
-    print("Criterion: Maximum MCC")
-    print(f"Selected threshold: {decision_threshold:.2f}")
-
-    print("\nSelected threshold metrics:")
-    print(
-        threshold_table[
-            threshold_table["selected"]
-        ].to_string(index=False)
-    )
-
-    # ------------------------------------------------------------------
-    # 8. FINAL MODEL TRAINING AND TEST EVALUATION
-    # ------------------------------------------------------------------
-
-    final_model.fit(X_train, y_train)
-
+    # --------------------------------------------------
+    # FINAL TEST EVALUATION
+    # --------------------------------------------------
     probabilities = final_model.predict_proba(X_test)[:, 1]
-
-    predictions = (
-        probabilities >= decision_threshold
-    ).astype(int)
-
-    tn, fp, fn, tp = confusion_matrix(
-        y_test,
-        predictions,
-        labels=[0, 1],
-    ).ravel()
-
-    test_specificity = (
-        tn / (tn + fp) if (tn + fp) > 0 else 0.0
-    )
+    predictions = (probabilities >= best_threshold).astype(int)
 
     metrics = {
-        "threshold": decision_threshold,
-
-        "accuracy": accuracy_score(
-            y_test, predictions
-        ),
-
-        "balanced_accuracy": balanced_accuracy_score(
-            y_test, predictions
-        ),
-
-        "precision": precision_score(
-            y_test, predictions, zero_division=0
-        ),
-
-        "recall": recall_score(
-            y_test, predictions, zero_division=0
-        ),
-
-        "specificity": test_specificity,
-
-        "f1": f1_score(
-            y_test, predictions, zero_division=0
-        ),
-
-        "f2": fbeta_score(
-            y_test, predictions, beta=2, zero_division=0
-        ),
-
-        "roc_auc": roc_auc_score(
-            y_test, probabilities
-        ),
-
-        "average_precision": average_precision_score(
-            y_test, probabilities
-        ),
-
-        "mcc": matthews_corrcoef(
-            y_test, predictions
-        ),
+        "accuracy": accuracy_score(y_test, predictions),
+        "balanced_accuracy": balanced_accuracy_score(y_test, predictions),
+        "precision": precision_score(y_test, predictions, zero_division=0),
+        "recall": recall_score(y_test, predictions, zero_division=0),
+        "f1": f1_score(y_test, predictions, zero_division=0),
+        "roc_auc": roc_auc_score(y_test, probabilities),
+        "average_precision": average_precision_score(y_test, probabilities),
+        "mcc": matthews_corrcoef(y_test, predictions),
+        "threshold": best_threshold
     }
-
-    cm = confusion_matrix(
-        y_test,
-        predictions,
-        labels=[0, 1],
-    )
+    cm = confusion_matrix(y_test, predictions)
 
     print("\nBEST MODEL:", best_name)
-    print(
-        "OOF threshold selected on training data "
-        f"(MCC criterion): {decision_threshold:.2f}"
-    )
-
-    print("\nTEST METRICS:")
-
+    print(f"TEST METRICS (threshold={best_threshold:.2f}):")
     for metric, value in metrics.items():
-        print(f"{metric:<22}: {value:.4f}")
-
-    print("\nConfusion matrix:")
+        print(f"{metric:<20}: {value:.4f}")
+    print("Confusion matrix:")
     print(cm)
+    print("Classification report:")
+    print(classification_report(
+        y_test, predictions, target_names=["No pCR", "pCR"], zero_division=0
+    ))
 
-    print("\nClassification report:")
-
-    print(
-        classification_report(
-            y_test,
-            predictions,
-            target_names=["No pCR", "pCR"],
-            zero_division=0,
-        )
-    )
-
-    # ------------------------------------------------------------------
-    # 9. SAVE RESULTS
-    # ------------------------------------------------------------------
-
-    cv_results.to_csv(
-        output_dir / "cv_model_comparison.csv",
-        index=False,
-    )
-
-    threshold_table.to_csv(
-        output_dir / "oof_threshold_analysis.csv",
-        index=False,
-    )
-
-    pd.DataFrame([metrics]).to_csv(
-        output_dir / "test_metrics.csv",
-        index=False,
-    )
-
-    with open(
-        output_dir / "classification_report.txt",
-        "w",
-        encoding="utf-8",
-    ) as f:
-
-        f.write(
-            classification_report(
-                y_test,
-                predictions,
-                target_names=["No pCR", "pCR"],
-                zero_division=0,
-            )
-        )
-
+    cv_results.to_csv(output_dir / "cv_model_comparison.csv", index=False)
+    pd.DataFrame([metrics]).to_csv(output_dir / "test_metrics.csv", index=False)
+    with open(output_dir / "classification_report.txt", "w", encoding="utf-8") as f:
+        f.write(classification_report(
+            y_test, predictions, target_names=["No pCR", "pCR"], zero_division=0
+        ))
         f.write("\nConfusion matrix:\n")
         f.write(np.array2string(cm))
-
     model_path = model_dir / "ispy2_pcr_model.joblib"
-
     joblib.dump({
         "model": final_model,
-        "feature_names": list(X.columns),
-        "target_mapping": {
-            "No pCR": 0,
-            "pCR": 1,
-        },
+        "threshold": best_threshold,
+        "threshold_table": threshold_table,
+        "test_probabilities": probabilities,
+        "test_predictions": predictions,
+        "y_test": y_test,
+        "target_mapping": {"No pCR": 0, "pCR": 1},
         "excluded_columns": excluded,
-        "threshold": decision_threshold,
+        "threshold": best_threshold,
         "best_model": best_name,
     }, model_path)
 
-    # ------------------------------------------------------------------
-    # 10. MODEL COMPARISON FIGURE
-    # ------------------------------------------------------------------
-
     fig, ax = plt.subplots(figsize=(8, 5))
-
     plot_data = cv_results.sort_values("f1", ascending=True)
-
-    ax.barh(
-        plot_data["model"],
-        plot_data["f1"],
-    )
-
+    ax.barh(plot_data["model"], plot_data["f1"])
     ax.set_xlabel("Mean cross-validation F1-score")
     ax.set_title("ISPY2 model comparison — pCR")
-
     fig.tight_layout()
-
-    fig.savefig(
-        fig_dir / "01_model_comparison_f1.png",
-        dpi=160,
-        bbox_inches="tight",
-    )
-
+    fig.savefig(fig_dir / "01_model_comparison_f1.png", dpi=160, bbox_inches="tight")
     plt.close(fig)
 
-    # ------------------------------------------------------------------
-    # 11. CONFUSION MATRIX FIGURE
-    # ------------------------------------------------------------------
-
     fig, ax = plt.subplots(figsize=(5, 4))
-
-    sns.heatmap(
-        cm,
-        annot=True,
-        fmt="d",
-        cmap="Blues",
-        cbar=False,
-        xticklabels=["No pCR", "pCR"],
-        yticklabels=["No pCR", "pCR"],
-        ax=ax,
-    )
-
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False,
+                xticklabels=["No pCR", "pCR"], yticklabels=["No pCR", "pCR"], ax=ax)
     ax.set_xlabel("Predicted")
     ax.set_ylabel("Actual")
     ax.set_title("ISPY2 confusion matrix")
-
     fig.tight_layout()
-
-    fig.savefig(
-        fig_dir / "02_confusion_matrix.png",
-        dpi=160,
-        bbox_inches="tight",
-    )
-
+    fig.savefig(fig_dir / "02_confusion_matrix.png", dpi=160, bbox_inches="tight")
     plt.close(fig)
-
-    # ------------------------------------------------------------------
-    # 12. THRESHOLD ANALYSIS FIGURE
-    # ------------------------------------------------------------------
-
-    fig, ax = plt.subplots(figsize=(9, 5))
-
-    ax.plot(
-        threshold_table["threshold"],
-        threshold_table["precision"],
-        label="Precision",
-    )
-
-    ax.plot(
-        threshold_table["threshold"],
-        threshold_table["recall"],
-        label="Recall",
-    )
-
-    ax.plot(
-        threshold_table["threshold"],
-        threshold_table["specificity"],
-        label="Specificity",
-    )
-
-    ax.plot(
-        threshold_table["threshold"],
-        threshold_table["mcc"],
-        label="MCC",
-    )
-
-    ax.axvline(
-        decision_threshold,
-        linestyle="--",
-        label=f"Selected threshold = {decision_threshold:.2f}",
-    )
-
-    ax.set_xlabel("Decision threshold")
-    ax.set_ylabel("Score")
-    ax.set_title("ISPY2 — Threshold analysis")
-    ax.legend()
-    ax.grid(alpha=0.3)
-
-    fig.tight_layout()
-
-    fig.savefig(
-        fig_dir / "03_threshold_analysis.png",
-        dpi=160,
-        bbox_inches="tight",
-    )
-
-    plt.close(fig)
-
-    # ------------------------------------------------------------------
-    # 13. MLFLOW TRACKING
-    # ------------------------------------------------------------------
 
     if use_mlflow:
-
         mlflow.set_tracking_uri("sqlite:///mlflow.db")
-
-        mlflow.set_experiment(
-            "ISPY2_pCR_Classification"
-        )
-
-        with mlflow.start_run(
-            run_name=f"ISPY2_{best_name}"
-        ) as run:
-
+        mlflow.set_experiment("ISPY2_pCR_Classification")
+        with mlflow.start_run(run_name=f"ISPY2_{best_name}") as run:
             mlflow.log_param("dataset", "ISPY2")
             mlflow.log_param("target", "pCR")
             mlflow.log_param("best_model", best_name)
             mlflow.log_param("test_size", 0.20)
-
-            mlflow.log_param(
-                "cv",
-                f"RepeatedStratifiedKFold_{cv_splits}x{cv_repeats}",
-            )
-
-            mlflow.log_param(
-                "threshold_selection",
-                "Maximum MCC on OOF training predictions",
-            )
-
-            mlflow.log_param(
-                "threshold",
-                decision_threshold,
-            )
-
-            mlflow.log_param(
-                "excluded_columns",
-                ",".join(excluded),
-            )
-
-            mlflow.log_param(
-                "numeric_features",
-                ",".join(numeric_cols),
-            )
-
-            mlflow.log_param(
-                "categorical_features",
-                ",".join(categorical_cols),
-            )
-
+            mlflow.log_param("cv", f"RepeatedStratifiedKFold_{cv_splits}x{cv_repeats}")
+            mlflow.log_param("excluded_columns", ",".join(excluded))
+            mlflow.log_param("numeric_features", ",".join(numeric_cols))
+            mlflow.log_param("categorical_features", ",".join(categorical_cols))
+            mlflow.log_param("threshold", best_threshold)
             for metric, value in metrics.items():
-                mlflow.log_metric(
-                    f"test_{metric}",
-                    float(value),
-                )
-
+                mlflow.log_metric(f"test_{metric}", float(value))
             for _, row in cv_results.iterrows():
-
-                with mlflow.start_run(
-                    run_name=f"CV_{row['model']}",
-                    nested=True,
-                ):
-
-                    mlflow.log_param(
-                        "model",
-                        row["model"],
-                    )
-
+                with mlflow.start_run(run_name=f"CV_{row['model']}", nested=True):
+                    mlflow.log_param("model", row["model"])
                     for metric in scoring:
-
-                        mlflow.log_metric(
-                            f"cv_{metric}",
-                            float(row[metric]),
-                        )
-
-                        mlflow.log_metric(
-                            f"cv_{metric}_std",
-                            float(row[f"{metric}_std"]),
-                        )
-
+                        mlflow.log_metric(f"cv_{metric}", float(row[metric]))
+                        mlflow.log_metric(f"cv_{metric}_std", float(row[f"{metric}_std"]))
             for artifact in [
                 output_dir / "cv_model_comparison.csv",
-                output_dir / "oof_threshold_analysis.csv",
                 output_dir / "test_metrics.csv",
                 output_dir / "classification_report.txt",
                 fig_dir / "01_model_comparison_f1.png",
                 fig_dir / "02_confusion_matrix.png",
-                fig_dir / "03_threshold_analysis.png",
                 model_path,
             ]:
-
                 mlflow.log_artifact(str(artifact))
-
-            mlflow.set_tag(
-                "target_definition",
-                "pCR clinical response",
-            )
-
-            mlflow.set_tag(
-                "arm_excluded",
-                "true",
-            )
-
-            print(
-                "\nISPY2 MLflow run id:",
-                run.info.run_id,
-            )
-
-    # ------------------------------------------------------------------
-    # 14. FINAL RETURN
-    # ------------------------------------------------------------------
+            mlflow.set_tag("target_definition", "pCR clinical response")
+            mlflow.set_tag("arm_excluded", "true")
+            print("ISPY2 MLflow run id:", run.info.run_id)
 
     print("\nISPY2 PIPELINE FINISHED")
     print("Results:", output_dir)
     print("Figures:", fig_dir)
     print("Model:", model_path)
-
     return {
         "best_model": best_name,
         "cv_results": cv_results,
         "test_metrics": metrics,
-        "threshold": decision_threshold,
-        "threshold_table": threshold_table,
         "confusion_matrix": cm,
         "model": final_model,
+        "threshold": best_threshold,
+        "threshold_table": threshold_table,
+        "test_probabilities": probabilities,
+        "test_predictions": predictions,
+        "y_test": y_test,
     }
+
+
+
+
+
+# ==========================================================================
+#  PART D — UNIFIED ENTRY POINT
+# ==========================================================================
+
+def _global_banner(text):
+    print("\n" + "#" * 70 + f"\n# {text}\n" + "#" * 70)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Unified pipeline: WDBC + WPBC + ISPY2"
+    )
+    parser.add_argument("--data", default=None, help="WPBC data path")
+    parser.add_argument("--ispy2-data", default=None, help="ISPY2 CSV path")
+    parser.add_argument("--fast", action="store_true", help="Use reduced CV for WPBC and ISPY2")
+    parser.add_argument("--fast-fs", action="store_true", help="Reduce WPBC feature-selection options")
+    parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow tracking")
+    parser.add_argument("--only-wdbc", action="store_true")
+    parser.add_argument("--only-wpbc", action="store_true")
+    parser.add_argument("--only-ispy2", action="store_true")
+    parser.add_argument("--show", action="store_true")
+    args = parser.parse_args()
+
+    selected = [args.only_wdbc, args.only_wpbc, args.only_ispy2]
+    if sum(selected) > 1:
+        parser.error("Use only one of --only-wdbc, --only-wpbc or --only-ispy2.")
+
+    use_mlflow = not args.no_mlflow
+    if not args.only_wpbc and not args.only_ispy2:
+        _global_banner("PIPELINE 1/3 — WDBC (Taguchi + ANN)")
+        run_wdbc_pipeline()
+
+    if not args.only_wdbc and not args.only_ispy2:
+        _global_banner("PIPELINE 2/3 — WPBC")
+        run_pipeline(args.data, fast=args.fast, use_mlflow=use_mlflow,
+                     show=args.show, fast_fs=args.fast_fs)
+
+    if not args.only_wdbc and not args.only_wpbc:
+        _global_banner("PIPELINE 3/3 — ISPY2 (pCR CLASSIFICATION)")
+        run_ispy2_pipeline(data_path=args.ispy2_data, fast=args.fast,
+                           use_mlflow=use_mlflow)
+
+    print("\n" + "=" * 70)
+    print("SELECTED PIPELINE(S) FINISHED")
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
