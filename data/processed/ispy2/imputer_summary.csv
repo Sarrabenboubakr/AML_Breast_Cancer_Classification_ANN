@@ -1,0 +1,10 @@
+imputer,nrmse_mean,nrmse_std
+iter_gb,0.9146,0.1586
+iter_tree_d3,0.9215,0.1528
+iter_tree_d5,0.9478,0.1498
+iter_et,0.9517,0.1457
+iter_rf,0.9633,0.1513
+knn_k10,0.9636,0.1444
+knn_k7,0.984,0.1425
+knn_k5,1.0049,0.1394
+knn_k3,1.0572,0.1605

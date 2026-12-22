@@ -1,0 +1,93 @@
+{
+    "best_model": "LogisticRegression",
+    "best_strategy": "class_weight",
+    "best_params": {},
+    "imputer": "iter_gb",
+    "threshold_recommended": 0.5,
+    "threshold_oof": 0.3,
+    "test_metrics_05": {
+        "threshold": 0.5,
+        "accuracy": 0.5989847715736041,
+        "balanced_accuracy": 0.6253257521914238,
+        "precision": 0.4230769230769231,
+        "recall": 0.6984126984126984,
+        "f1": 0.5269461077844312,
+        "roc_auc": 0.6979388770433547,
+        "average_precision": 0.5268177184265154,
+        "mcc": 0.234171935499826
+    },
+    "test_metrics_oof": {
+        "threshold": 0.3,
+        "accuracy": 0.5431472081218274,
+        "balanced_accuracy": 0.6389481165600569,
+        "precision": 0.40425531914893614,
+        "recall": 0.9047619047619048,
+        "f1": 0.5588235294117647,
+        "roc_auc": 0.6979388770433547,
+        "average_precision": 0.5268177184265154,
+        "mcc": 0.28734375581267163
+    },
+    "confusion_matrix": [
+        [
+            74,
+            60
+        ],
+        [
+            19,
+            44
+        ]
+    ],
+    "multi_split_summary": {
+        "accuracy": {
+            "mean": 0.594,
+            "std": 0.023,
+            "min": 0.569,
+            "max": 0.614
+        },
+        "balanced_accuracy": {
+            "mean": 0.62,
+            "std": 0.005,
+            "min": 0.615,
+            "max": 0.625
+        },
+        "precision": {
+            "mean": 0.419,
+            "std": 0.011,
+            "min": 0.407,
+            "max": 0.429
+        },
+        "recall": {
+            "mean": 0.693,
+            "std": 0.072,
+            "min": 0.619,
+            "max": 0.762
+        },
+        "f1": {
+            "mean": 0.521,
+            "std": 0.013,
+            "min": 0.506,
+            "max": 0.53
+        },
+        "roc_auc": {
+            "mean": 0.687,
+            "std": 0.01,
+            "min": 0.68,
+            "max": 0.698
+        },
+        "average_precision": {
+            "mean": 0.52,
+            "std": 0.033,
+            "min": 0.484,
+            "max": 0.548
+        },
+        "mcc": {
+            "mean": 0.226,
+            "std": 0.009,
+            "min": 0.216,
+            "max": 0.234
+        }
+    },
+    "include_arm": false,
+    "mp_leakage_corr": 0.22693919561617,
+    "scale_pos_weight": 2.1
+}

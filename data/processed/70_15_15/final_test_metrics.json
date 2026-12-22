@@ -1,7 +1,5 @@
 {
     "accuracy": 0.9883720930232558,
-    "precision": 1.0,
-    "recall": 0.96875,
     "f1_score": 0.9841269841269841,
     "roc_auc": 0.9994212962962963,
     "confusion_matrix": [
