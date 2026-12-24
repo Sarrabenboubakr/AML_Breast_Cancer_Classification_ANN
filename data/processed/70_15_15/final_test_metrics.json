@@ -1,21 +1,54 @@
 {
-    "accuracy": 0.9883720930232558,
-    "f1_score": 0.9841269841269841,
-    "roc_auc": 0.9994212962962963,
-    "confusion_matrix": [
-        [
-            54,
-            0
-        ],
-        [
-            1,
-            31
-        ]
-    ],
+    "number_of_simulations": 30,
+    "simulation_architecture": {
+        "hidden_neurons": 15,
+        "activation": "relu",
+        "learning_rate_init": 0.001,
+        "alpha": 0.0001
+    },
+    "metrics_mean_std": {
+        "train_accuracy": {
+            "mean": 0.9817420435510887,
+            "std": 0.004009979751509983
+        },
+        "validation_accuracy": {
+            "mean": 0.9650980392156864,
+            "std": 0.01840387516279752
+        },
+        "accuracy": {
+            "mean": 0.9662790697674417,
+            "std": 0.01963610313942924
+        },
+        "balanced_accuracy": {
+            "mean": 0.9627507716049382,
+            "std": 0.020306437649230593
+        },
+        "precision": {
+            "mean": 0.9621176598071677,
+            "std": 0.04162048202258137
+        },
+        "recall": {
+            "mean": 0.9489583333333333,
+            "std": 0.036224103909178886
+        },
+        "f1_score": {
+            "mean": 0.9545698223872172,
+            "std": 0.025981667537885764
+        },
+        "roc_auc": {
+            "mean": 0.9935378086419753,
+            "std": 0.0060123048633874375
+        },
+        "error_rate": {
+            "mean": 0.03372093023255813,
+            "std": 0.01963610313942924
+        }
+    },
     "best_taguchi_config": {
         "hidden_neurons": 10,
         "activation": "relu",
         "learning_rate_init": 0.001,
         "alpha": 0.0001
-    }
+    },
+    "results_csv": "wdbc_30_simulations_results.csv"
 }

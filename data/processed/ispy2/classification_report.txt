@@ -1,12 +1,12 @@
               precision    recall  f1-score   support
 
-      No pCR       0.84      0.40      0.54       134
-         pCR       0.40      0.84      0.54        63
+      No pCR       0.81      0.44      0.57       134
+         pCR       0.40      0.78      0.52        63
 
-    accuracy                           0.54       197
-   macro avg       0.62      0.62      0.54       197
-weighted avg       0.70      0.54      0.54       197
+    accuracy                           0.55       197
+   macro avg       0.60      0.61      0.55       197
+weighted avg       0.68      0.55      0.56       197
 
 Confusion matrix:
-[[53 81]
- [10 53]]
+[[59 75]
+ [14 49]]
