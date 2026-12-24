@@ -87,6 +87,231 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ==========================================================================
+#  XAI — SHAP + LIME (post-training; does not alter model fitting)
+# ==========================================================================
+def run_xai_analysis(dataset_name, predict_proba_fn, X_train, X_test, output_dir,
+                     positive_class_name, max_background=40, max_explain=20):
+    """Run SHAP and LIME on original columns using a numeric, reversible view.
+
+    Categorical values are encoded only for the explainers and decoded before
+    calling the fitted sklearn pipeline. Constant columns are excluded from
+    LIME perturbations to avoid scipy's truncated-normal scale=0 error.
+    This function does not refit or modify the predictive model.
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    X_train = pd.DataFrame(X_train).reset_index(drop=True).copy()
+    X_test = pd.DataFrame(X_test).reset_index(drop=True).copy()
+    if X_train.empty or X_test.empty:
+        print(f"[XAI:{dataset_name}] Empty train/test data; skipped.")
+        return []
+
+    # Detect categorical columns from their actual dtype. In ISPY2, Arm/HR/
+    # HER2/MP are explicitly strings; in WPBC the clinical predictors are numeric.
+    categorical_cols = [
+        c for c in X_train.columns
+        if (pd.api.types.is_object_dtype(X_train[c])
+            or isinstance(X_train[c].dtype, pd.CategoricalDtype)
+            or pd.api.types.is_bool_dtype(X_train[c]))
+    ]
+    numeric_cols = [c for c in X_train.columns if c not in categorical_cols]
+
+    # Stable categorical mappings learned from TRAIN only; missing values get
+    # their own category so they cannot collide with the first observed class.
+    category_values = {}
+    category_to_code = {}
+    for col in categorical_cols:
+        vals = X_train[col].astype(object).where(X_train[col].notna(), "__XAI_MISSING__")
+        cats = list(pd.unique(vals))
+        if "__XAI_MISSING__" not in cats:
+            cats.append("__XAI_MISSING__")
+        category_values[col] = cats
+        category_to_code[col] = {v: i for i, v in enumerate(cats)}
+
+    def encode_frame(frame):
+        out = pd.DataFrame(index=frame.index)
+        for col in X_train.columns:
+            if col in categorical_cols:
+                vals = frame[col].astype(object).where(
+                    frame[col].notna(), "__XAI_MISSING__")
+                mapping = category_to_code[col]
+                out[col] = vals.map(mapping).fillna(mapping["__XAI_MISSING__"]).astype(float)
+            else:
+                out[col] = pd.to_numeric(frame[col], errors="coerce")
+        return out.astype(float)
+
+    def decode_frame(array):
+        arr = np.asarray(array, dtype=float)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        frame = pd.DataFrame(index=np.arange(len(arr)), columns=X_train.columns)
+        for j, col in enumerate(X_train.columns):
+            if col in categorical_cols:
+                cats = category_values[col]
+                decoded = []
+                for value in arr[:, j]:
+                    idx = int(np.clip(np.rint(value), 0, len(cats) - 1))
+                    item = cats[idx]
+                    decoded.append(np.nan if item == "__XAI_MISSING__" else item)
+                frame[col] = decoded
+            else:
+                frame[col] = pd.to_numeric(pd.Series(arr[:, j]), errors="coerce")
+        return frame
+
+    X_train_num = encode_frame(X_train)
+    X_test_num = encode_frame(X_test)
+    rng = np.random.RandomState(42)
+    bg_idx = rng.choice(len(X_train_num), size=min(max_background, len(X_train_num)),
+                        replace=False)
+    exp_idx = np.arange(min(max_explain, len(X_test_num)))
+    background = X_train_num.iloc[bg_idx].copy()
+    explain_data = X_test_num.iloc[exp_idx].copy()
+    generated = []
+
+    def predict_positive(data):
+        frame = decode_frame(data)
+        probabilities = np.asarray(predict_proba_fn(frame), dtype=float)
+        if probabilities.ndim != 2 or probabilities.shape[1] < 2:
+            raise ValueError("predict_proba must return two class-probability columns.")
+        return probabilities[:, 1]
+
+    # SHAP uses the same numeric representation as LIME. Category codes are
+    # decoded before prediction, so the classifier always receives original data.
+    try:
+        import shap
+        masker = shap.maskers.Independent(background.to_numpy())
+        explainer = shap.Explainer(predict_positive, masker, algorithm="permutation",
+                                   feature_names=list(X_train.columns))
+        max_evals = max(2 * X_train.shape[1] + 1, 2 * X_train.shape[1] + 5)
+        shap_values = explainer(explain_data.to_numpy(), max_evals=max_evals)
+
+        plt.figure(figsize=(10, 7))
+        shap.plots.beeswarm(shap_values, max_display=min(20, X_train.shape[1]), show=False)
+        plt.title(f"{dataset_name} — SHAP summary ({positive_class_name})")
+        plt.tight_layout()
+        path = output_dir / f"{dataset_name.lower()}_shap_summary.png"
+        plt.savefig(path, dpi=180, bbox_inches="tight")
+        plt.close()
+        generated.append(path)
+
+        plt.figure(figsize=(9, 6))
+        shap.plots.bar(shap_values, max_display=min(20, X_train.shape[1]), show=False)
+        plt.title(f"{dataset_name} — SHAP global importance")
+        plt.tight_layout()
+        path = output_dir / f"{dataset_name.lower()}_shap_bar.png"
+        plt.savefig(path, dpi=180, bbox_inches="tight")
+        plt.close()
+        generated.append(path)
+
+        try:
+            plt.figure(figsize=(10, 6))
+            shap.plots.waterfall(shap_values[0],
+                                 max_display=min(15, X_train.shape[1]), show=False)
+            plt.tight_layout()
+            path = output_dir / f"{dataset_name.lower()}_shap_waterfall.png"
+            plt.savefig(path, dpi=180, bbox_inches="tight")
+            plt.close()
+            generated.append(path)
+        except Exception as exc:
+            plt.close("all")
+            print(f"[XAI:{dataset_name}] SHAP waterfall skipped: {exc}")
+        print(f"[XAI:{dataset_name}] SHAP explanations saved.")
+    except ImportError:
+        print(f"[XAI:{dataset_name}] SHAP is not installed; run: pip install shap")
+    except Exception as exc:
+        plt.close("all")
+        print(f"[XAI:{dataset_name}] SHAP failed (pipeline continues): {exc}")
+
+    # LIME requires finite numeric data. Fill numeric NaNs with TRAIN medians
+    # for perturbation generation; the fitted model's own imputer remains intact.
+    try:
+        from lime.lime_tabular import LimeTabularExplainer
+        lime_train = X_train_num.copy()
+        lime_test = X_test_num.iloc[exp_idx].copy()
+        numeric_fill = {}
+        for col in numeric_cols:
+            median = pd.to_numeric(lime_train[col], errors="coerce").median()
+            if not np.isfinite(median):
+                median = 0.0
+            numeric_fill[col] = float(median)
+            lime_train[col] = pd.to_numeric(lime_train[col], errors="coerce").fillna(median)
+            lime_test[col] = pd.to_numeric(lime_test[col], errors="coerce").fillna(median)
+
+        # Remove constant/nearly constant columns from LIME: scipy's truncated
+        # normal sampler requires a strictly positive scale parameter.
+        active_cols = []
+        for col in X_train.columns:
+            vals = pd.to_numeric(lime_train[col], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(vals).all() and np.nanstd(vals) > 1e-8:
+                active_cols.append(col)
+        if not active_cols:
+            raise ValueError("No variable feature remains for LIME after removing constants.")
+
+        train_lime = lime_train[active_cols].to_numpy(dtype=float)
+        test_lime = lime_test[active_cols].to_numpy(dtype=float)
+        lime_categorical_features = [i for i, col in enumerate(active_cols)
+                                     if col in categorical_cols]
+        lime_categorical_names = {}
+        for i, col in enumerate(active_cols):
+            if col in categorical_cols:
+                lime_categorical_names[i] = {
+                    j: str(value) for j, value in enumerate(category_values[col])
+                }
+
+        # Reconstruct a complete original-row frame; unchanged/dropped features
+        # retain the selected test patient's original values.
+        base_row = X_test.iloc[int(exp_idx[0])].copy()
+        def lime_predict(array):
+            arr = np.asarray(array, dtype=float)
+            frame = pd.DataFrame([base_row.to_dict()] * len(arr))
+            for j, col in enumerate(active_cols):
+                if col in categorical_cols:
+                    cats = category_values[col]
+                    decoded = []
+                    for value in arr[:, j]:
+                        item = cats[int(np.clip(np.rint(value), 0, len(cats) - 1))]
+                        decoded.append(np.nan if item == "__XAI_MISSING__" else item)
+                    frame[col] = decoded
+                else:
+                    frame[col] = arr[:, j]
+            return np.asarray(predict_proba_fn(frame), dtype=float)
+
+        explainer = LimeTabularExplainer(
+            training_data=train_lime,
+            feature_names=active_cols,
+            class_names=["Classe négative", positive_class_name],
+            categorical_features=lime_categorical_features,
+            categorical_names=lime_categorical_names,
+            mode="classification", discretize_continuous=True,
+            random_state=42,
+        )
+        explanation = explainer.explain_instance(
+            test_lime[0], lime_predict,
+            num_features=min(15, len(active_cols)), labels=(1,), num_samples=3000,
+        )
+        path = output_dir / f"{dataset_name.lower()}_lime_local.html"
+        explanation.save_to_file(str(path))
+        fig = explanation.as_pyplot_figure(label=1)
+        fig.set_size_inches(10, 6)
+        fig.tight_layout()
+        png_path = output_dir / f"{dataset_name.lower()}_lime_local.png"
+        fig.savefig(png_path, dpi=180, bbox_inches="tight")
+        plt.close(fig)
+        generated.extend([path, png_path])
+        print(f"[XAI:{dataset_name}] LIME local explanation saved.")
+    except ImportError:
+        print(f"[XAI:{dataset_name}] LIME is not installed; run: pip install lime")
+    except Exception as exc:
+        plt.close("all")
+        print(f"[XAI:{dataset_name}] LIME failed (pipeline continues): {exc}")
+
+    if generated:
+        pd.DataFrame({"artifact": [str(x) for x in generated]}).to_csv(
+            output_dir / "xai_artifacts.csv", index=False)
+    return generated
+
+
+# ==========================================================================
 #  PART A — WDBC PIPELINE (ANN + KNN + GRADIENT BOOSTING)
 #  Méthodologie intégrée depuis le fichier fourni par l'utilisateur.
 # ==========================================================================
@@ -570,7 +795,17 @@ def run_wdbc_pipeline():
     evaluate_and_save(
         X, selected, artifact, data, val_accuracy, test_pred, malignant_prob
     )
-    print("\\n" + "=" * 72)
+    X_train_xai = pd.DataFrame(data["X_train"], columns=data["feature_names"])
+    X_test_xai = pd.DataFrame(data["X_test"], columns=data["feature_names"])
+    def wdbc_predict_proba(frame):
+        if artifact["model_type"] == "ANN_ensemble":
+            return np.mean([m.predict_proba(frame.to_numpy()) for m in artifact["models"]], axis=0)
+        return artifact["model"].predict_proba(frame.to_numpy())
+    run_xai_analysis(
+        "WDBC", wdbc_predict_proba, X_train_xai, X_test_xai,
+        ROOT / "reports" / "xai" / "wdbc", "Malin (M)"
+    )
+    print("\n" + "=" * 72)
     print("WDBC PIPELINE TERMINE")
     print("=" * 72)
     print(f"Meilleur modèle : {selected['model']}")
@@ -1769,6 +2004,12 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
         test_proba=proba,
     )
 
+    # XAI post-training: keep the selected WPBC pipeline unchanged.
+    run_xai_analysis(
+        "WPBC", final_model.predict_proba, X_train, X_test,
+        PROJECT_ROOT / "reports" / "xai" / "wpbc", "Récidive"
+    )
+
     # ----  STEP 11b: MULTI-SPLIT STABILITY (10 random splits) -----------
     _banner(f"STEP 11b  MULTI-SPLIT STABILITY ({MULTI_SPLIT_N} splits)")
     df_multi = multi_split_evaluation(
@@ -2091,6 +2332,10 @@ def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
     best_pipeline = fitted[(best_name, best_imputer)]
     best_predictions = best_pipeline.predict(X_test)
     best_probabilities = best_pipeline.predict_proba(X_test)[:, 1]
+    run_xai_analysis(
+        "ISPY2", best_pipeline.predict_proba, X_train, X_test,
+        ISPY2_FIG_DIR.parent / "xai" / "ispy2", "pCR"
+    )
     cm = confusion_matrix(y_test, best_predictions)
 
     print("\\n" + "=" * 70)

@@ -8,14 +8,14 @@
     "selected_parameters": {
         "neurones": 11
     },
-    "selection_validation_mean": 0.982456140350877,
+    "selection_validation_mean": 0.9807017543859649,
     "final_validation_accuracy": 0.9649122807017544,
     "test_metrics": {
         "accuracy": 0.9824561403508771,
         "precision_malignant": 1.0,
         "recall_malignant": 0.9523809523809523,
         "f1_malignant": 0.975609756097561,
-        "roc_auc": 0.9973544973544973
+        "roc_auc": 0.996031746031746
     },
     "confusion_matrix": [
         [

@@ -3,3 +3,15 @@ numpy
 scikit-learn
 mlflow
 joblib
+
+# Explainable AI (XAI)
+shap
+lime
+
+# Visualisation
+matplotlib
+seaborn
+scipy
+
+# Imbalanced data
+imbalanced-learn

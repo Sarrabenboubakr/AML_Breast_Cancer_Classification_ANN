@@ -1,6 +1,6 @@
 {
     "best_model": "Logistic_Regression",
-    "best_imputer": "KNN",
+    "best_imputer": "RandomForest_Iterative",
     "selection_metric": "nested_CV_accuracy",
     "test_metrics": {
         "test_accuracy": 0.7309644670050761,
