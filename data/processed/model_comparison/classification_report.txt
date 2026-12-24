@@ -1,0 +1,8 @@
+              precision    recall  f1-score   support
+
+   Benin (B)       0.97      1.00      0.99        36
+   Malin (M)       1.00      0.95      0.98        21
+
+    accuracy                           0.98        57
+   macro avg       0.99      0.98      0.98        57
+weighted avg       0.98      0.98      0.98        57

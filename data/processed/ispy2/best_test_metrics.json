@@ -1,0 +1,31 @@
+{
+    "best_model": "Logistic_Regression",
+    "best_imputer": "KNN",
+    "selection_metric": "nested_CV_accuracy",
+    "test_metrics": {
+        "test_accuracy": 0.7309644670050761,
+        "test_balanced_accuracy": 0.6214167258943378,
+        "test_precision": 0.6666666666666666,
+        "test_recall": 0.31746031746031744,
+        "test_f1": 0.43010752688172044,
+        "test_roc_auc": 0.7256574271499644
+    },
+    "features": [
+        "Age_at_Screening",
+        "Arm",
+        "HR",
+        "HER2",
+        "MP"
+    ],
+    "baseline_test_accuracy": 0.6802030456852792,
+    "confusion_matrix": [
+        [
+            124,
+            10
+        ],
+        [
+            43,
+            20
+        ]
+    ]
+}

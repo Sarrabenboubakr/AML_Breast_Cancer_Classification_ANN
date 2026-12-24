@@ -1,7 +1,7 @@
 """
 ==========================================================================
  pipeline_wdbc_wpbc.py  (v4)
- Unified pipeline: WDBC + WPBC + ISPY2 with predictive imputation
+ Unified pipeline: WDBC + WPBC (5 models) + ISPY2 (4 models)
 
  CHANGELOG v4 (WPBC only):
     Threshold: 0.50 recommended, OOF-optimized reported for comparison
@@ -9,7 +9,7 @@
     Feature selection: k ∈ {0, 8, 12, 16, 20} — full comparison
     VotingClassifier: GaussianNB + LogisticRegression + ExtraTrees
     Feature selection stability: frequency across 25 CV folds
-    10 models + Voting = 11 models, 3 strategies — kept
+    4 models + Voting = 5 models, 3 strategies — kept
     WDBC data has no missing values; Taguchi ANN training is retained
 
  USAGE:
@@ -87,342 +87,498 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ==========================================================================
-#  PART A — WDBC PIPELINE  (UNCHANGED — bit-for-bit identical to prepare_wdbc.py)
+#  PART A — WDBC PIPELINE (ANN + KNN + GRADIENT BOOSTING)
+#  Méthodologie intégrée depuis le fichier fourni par l'utilisateur.
 # ==========================================================================
 
 def run_wdbc_pipeline():
-    """WDBC — Taguchi L9 + ANN. Logic IDENTICAL to prepare_wdbc.py."""
-    import mlflow
+    """Compare ANN, KNN et Gradient Boosting sur validation, puis évalue le test indépendant."""
+    import json
+    import warnings
+    from sklearn.exceptions import ConvergenceWarning
+    from sklearn.metrics import (
+        accuracy_score, classification_report, confusion_matrix,
+        f1_score, precision_score, recall_score, roc_auc_score,
+    )
+    from sklearn.model_selection import train_test_split
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import MinMaxScaler
 
-    DATA_PATH = (PROJECT_ROOT / "data" / "raw" /
-                 "breast+cancer+wisconsin+diagnostic (3)" / "wdbc.data")
-    OUTPUT_DIR = PROJECT_ROOT / "data" / "processed" / "70_15_15"
-    MODEL_DIR = PROJECT_ROOT / "models"
+    warnings.filterwarnings("ignore", category=ConvergenceWarning)
+
+    # ============================================================
+    # 1. CONFIGURATION
+    # ============================================================
+
+    ROOT = PROJECT_ROOT
+    DATA_PATH = (
+        ROOT / "data" / "raw"
+        / "breast+cancer+wisconsin+diagnostic (3)"
+        / "wdbc.data"
+    )
+    OUTPUT_DIR = ROOT / "data" / "processed" / "model_comparison"
+    MODEL_DIR = ROOT / "models"
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
-    RANDOM_STATE = 42
-    TRAIN_RATIO, VAL_RATIO, TEST_RATIO = 0.70, 0.15, 0.15
-
-    TAGUCHI_LEVELS = {
-        "hidden_neurons": [10, 15, 20],
-        "activation": ["relu", "tanh", "logistic"],
-        "learning_rate_init": [0.001, 0.01, 0.05],
-        "alpha": [0.0001, 0.001, 0.01],
+    PARTITIONS = {
+        "50_25_25": (0.50, 0.25, 0.25),
+        "60_20_20": (0.60, 0.20, 0.20),
+        "70_15_15": (0.70, 0.15, 0.15),
+        "80_10_10": (0.80, 0.10, 0.10),
     }
-    REPEATS = [42, 43, 44]
+    SELECTION_SEEDS = list(range(42, 52))
+    FINAL_SEEDS = list(range(1000, 1030))
 
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
-    mlflow.set_experiment("WDBC_Taguchi_ANN")
-
-    columns = [
-        "ID", "diagnosis",
-        "radius_mean", "texture_mean", "perimeter_mean", "area_mean",
-        "smoothness_mean", "compactness_mean", "concavity_mean",
-        "concave_points_mean", "symmetry_mean", "fractal_dimension_mean",
-        "radius_se", "texture_se", "perimeter_se", "area_se",
-        "smoothness_se", "compactness_se", "concavity_se",
-        "concave_points_se", "symmetry_se", "fractal_dimension_se",
-        "radius_worst", "texture_worst", "perimeter_worst", "area_worst",
-        "smoothness_worst", "compactness_worst", "concavity_worst",
-        "concave_points_worst", "symmetry_worst", "fractal_dimension_worst",
+    ANN_NEURONS = list(range(10, 21))
+    KNN_NEIGHBORS = [3, 5, 7, 9, 11]
+    GB_CONFIGS = [
+        {"n_estimators": 100, "learning_rate": 0.05, "max_depth": 1},
+        {"n_estimators": 100, "learning_rate": 0.10, "max_depth": 1},
+        {"n_estimators": 100, "learning_rate": 0.05, "max_depth": 2},
+        {"n_estimators": 150, "learning_rate": 0.05, "max_depth": 2},
     ]
 
-    if not DATA_PATH.exists():
-        raise FileNotFoundError(f"Dataset not found: {DATA_PATH}")
-
-    df = pd.read_csv(DATA_PATH, header=None, names=columns)
-    print("Dataset shape:", df.shape)
-    print("Missing values:", int(df.isnull().sum().sum()))
-
-    if df.shape != (569, 32):
-        raise ValueError(f"Unexpected dataset shape: {df.shape}. Expected (569, 32).")
-    if df.isnull().values.any():
-        raise ValueError("Missing values found.")
-
-    print("\nOriginal diagnosis distribution:")
-    print(df["diagnosis"].value_counts())
-
-    df = df.drop(columns=["ID"])
-    df["diagnosis"] = df["diagnosis"].map({"B": 0, "M": 1})
-    if df["diagnosis"].isnull().any():
-        raise ValueError("Unexpected diagnosis labels found.")
-
-    X = df.drop(columns=["diagnosis"]).apply(pd.to_numeric, errors="raise")
-    y = df["diagnosis"].astype(int)
-    print("\nNumber of samples:", len(X))
-    print("Number of input features:", X.shape[1])
-
-    X_train, X_temp, y_train, y_temp = train_test_split(
-        X, y, train_size=TRAIN_RATIO, random_state=RANDOM_STATE, stratify=y)
-    X_val, X_test, y_val, y_test = train_test_split(
-        X_temp, y_temp,
-        test_size=TEST_RATIO / (VAL_RATIO + TEST_RATIO),
-        random_state=RANDOM_STATE, stratify=y_temp)
-
-    scaler_pipeline = Pipeline([("scaler", MinMaxScaler(feature_range=(-1, 1)))])
-    X_train_s = scaler_pipeline.fit_transform(X_train)
-    X_val_s = scaler_pipeline.transform(X_val)
-    X_test_s = scaler_pipeline.transform(X_test)
-
-    def to_dataframe(features, target):
-        result = pd.DataFrame(features, columns=X.columns)
-        result["diagnosis"] = target.to_numpy()
-        return result
-
-    to_dataframe(X_train_s, y_train).to_csv(OUTPUT_DIR / "train.csv", index=False)
-    to_dataframe(X_val_s, y_val).to_csv(OUTPUT_DIR / "validation.csv", index=False)
-    to_dataframe(X_test_s, y_test).to_csv(OUTPUT_DIR / "test.csv", index=False)
-    joblib.dump(scaler_pipeline, OUTPUT_DIR / "preprocessing_pipeline.pkl")
-
-    L9 = [[0,0,0,0],[0,1,1,1],[0,2,2,2],
-          [1,0,1,2],[1,1,2,0],[1,2,0,1],
-          [2,0,2,1],[2,1,0,2],[2,2,1,0]]
-    factor_names = list(TAGUCHI_LEVELS.keys())
-    taguchi_trials = []
-    for trial_number, row in enumerate(L9, start=1):
-        config = {factor_names[i]: TAGUCHI_LEVELS[factor_names[i]][row[i]]
-                  for i in range(len(factor_names))}
-        config["trial"] = trial_number
-        taguchi_trials.append(config)
-
-    taguchi_results = []
-    print("\n========== TAGUCHI OPTIMIZATION ==========")
-    for config in taguchi_trials:
-        validation_accuracies = []
-        for seed in REPEATS:
-            ann = MLPClassifier(
-                hidden_layer_sizes=(config["hidden_neurons"],),
-                activation=config["activation"], solver="adam",
-                learning_rate_init=config["learning_rate_init"],
-                alpha=config["alpha"], max_iter=1500,
-                early_stopping=False, random_state=seed)
-            ann.fit(X_train_s, y_train)
-            validation_accuracies.append(
-                accuracy_score(y_val, ann.predict(X_val_s)))
-        values = np.maximum(np.array(validation_accuracies), 1e-10)
-        sn_ratio = -10 * np.log10(np.mean(1.0 / (values ** 2)))
-        result = {**config,
-                  "mean_validation_accuracy": float(np.mean(validation_accuracies)),
-                  "std_validation_accuracy": float(np.std(validation_accuracies)),
-                  "sn_ratio": float(sn_ratio)}
-        taguchi_results.append(result)
-        print(f"Trial {config['trial']:02d} | "
-              f"neurons={config['hidden_neurons']:2d}, "
-              f"activation={config['activation']:9s}, "
-              f"lr={config['learning_rate_init']}, "
-              f"alpha={config['alpha']} | "
-              f"val_accuracy={result['mean_validation_accuracy']:.4f} | "
-              f"S/N={result['sn_ratio']:.4f}")
-
-    pd.DataFrame(taguchi_results).to_csv(OUTPUT_DIR / "taguchi_results.csv", index=False)
-
-    best_result = max(taguchi_results, key=lambda item: item["sn_ratio"])
-    best_config = {key: best_result[key] for key in factor_names}
-    print("\nBest Taguchi configuration:")
-    print(json.dumps(best_config, indent=4))
-    print("Best mean validation accuracy:",
-          f"{best_result['mean_validation_accuracy']:.4f}")
-    print("Best S/N ratio:", f"{best_result['sn_ratio']:.4f}")
-
-    # ------------------------------------------------------------------
-    # FINAL EVALUATION: 30 independent simulations (70/15/15 each)
-    # The Taguchi-selected activation, learning rate and alpha are retained.
-    # The final architecture is fixed to 15 neurons as required by the report.
-    # ------------------------------------------------------------------
-    N_SIMULATIONS = 30
-    simulation_config = {
-        **best_config,
-        "hidden_neurons": 15,
+    ANN_PARAMS = {
+        "activation": "logistic",
+        "solver": "lbfgs",
+        "alpha": 0.0001,
+        "max_iter": 10000,
+        "max_fun": 50000,
+        "tol": 1e-7,
     }
-    simulation_rows = []
-    final_ann = None
-    final_scaler = None
-    final_split = None
 
-    print(f"\\n========== {N_SIMULATIONS} INDEPENDENT ANN SIMULATIONS ==========")
-    for simulation_id in range(1, N_SIMULATIONS + 1):
-        seed = 1000 + simulation_id
 
-        X_sim_train, X_sim_temp, y_sim_train, y_sim_temp = train_test_split(
-            X, y, train_size=TRAIN_RATIO, random_state=seed, stratify=y
-        )
-        X_sim_val, X_sim_test, y_sim_val, y_sim_test = train_test_split(
-            X_sim_temp, y_sim_temp,
-            test_size=TEST_RATIO / (VAL_RATIO + TEST_RATIO),
-            random_state=seed, stratify=y_sim_temp
-        )
+    # ============================================================
+    # 2. DONNEES ET PARTITIONS
+    # ============================================================
 
-        sim_scaler = Pipeline([
-            ("scaler", MinMaxScaler(feature_range=(-1, 1)))
-        ])
-        X_sim_train_s = sim_scaler.fit_transform(X_sim_train)
-        X_sim_val_s = sim_scaler.transform(X_sim_val)
-        X_sim_test_s = sim_scaler.transform(X_sim_test)
+    def load_dataset():
+        if not DATA_PATH.exists():
+            raise FileNotFoundError(f"Dataset introuvable : {DATA_PATH}")
 
-        # First fit on the 70% training subset to measure train/validation
-        # performance without using validation data during fitting.
-        validation_ann = MLPClassifier(
-            hidden_layer_sizes=(15,),
-            activation=simulation_config["activation"],
-            solver="adam",
-            learning_rate_init=simulation_config["learning_rate_init"],
-            alpha=simulation_config["alpha"],
-            max_iter=1500,
-            early_stopping=False,
-            random_state=seed,
-        )
-        validation_ann.fit(X_sim_train_s, y_sim_train)
-        train_accuracy = accuracy_score(
-            y_sim_train, validation_ann.predict(X_sim_train_s)
-        )
-        validation_accuracy = accuracy_score(
-            y_sim_val, validation_ann.predict(X_sim_val_s)
-        )
+        df = pd.read_csv(DATA_PATH, header=None)
+        y = df.iloc[:, 1].map({"B": 0, "M": 1})
+        if y.isna().any():
+            raise ValueError("Diagnostic inconnu dans le dataset.")
 
-        # Refit with train + validation, then evaluate once on the held-out 15%.
-        X_sim_train_val_s = np.vstack([X_sim_train_s, X_sim_val_s])
-        y_sim_train_val = pd.concat(
-            [y_sim_train, y_sim_val], ignore_index=True
-        )
-        sim_ann = MLPClassifier(
-            hidden_layer_sizes=(15,),
-            activation=simulation_config["activation"],
-            solver="adam",
-            learning_rate_init=simulation_config["learning_rate_init"],
-            alpha=simulation_config["alpha"],
-            max_iter=1500,
-            early_stopping=False,
-            random_state=seed,
-        )
-        sim_ann.fit(X_sim_train_val_s, y_sim_train_val)
+        X = df.iloc[:, 2:32].astype(float).copy()
+        measures = [
+            "radius", "texture", "perimeter", "area", "smoothness",
+            "compactness", "concavity", "concave_points", "symmetry",
+            "fractal_dimension",
+        ]
+        groups = ["mean", "se", "worst"]
+        X.columns = [
+            f"{measure}_{group}"
+            for group in groups
+            for measure in measures
+        ]
 
-        sim_pred = sim_ann.predict(X_sim_test_s)
-        sim_prob = sim_ann.predict_proba(X_sim_test_s)[:, 1]
-        row = {
-            "simulation": simulation_id,
-            "random_seed": seed,
-            "hidden_neurons": 15,
-            "activation": simulation_config["activation"],
-            "learning_rate_init": simulation_config["learning_rate_init"],
-            "alpha": simulation_config["alpha"],
-            "train_samples": len(X_sim_train),
-            "validation_samples": len(X_sim_val),
-            "test_samples": len(X_sim_test),
-            "train_accuracy": train_accuracy,
-            "validation_accuracy": validation_accuracy,
-            "accuracy": accuracy_score(y_sim_test, sim_pred),
-            "balanced_accuracy": balanced_accuracy_score(y_sim_test, sim_pred),
-            "precision": precision_score(y_sim_test, sim_pred, zero_division=0),
-            "recall": recall_score(y_sim_test, sim_pred, zero_division=0),
-            "f1_score": f1_score(y_sim_test, sim_pred, zero_division=0),
-            "roc_auc": roc_auc_score(y_sim_test, sim_prob),
-            "error_rate": 1.0 - accuracy_score(y_sim_test, sim_pred),
+        print("=" * 72)
+        print("CHARGEMENT DU DATASET WDBC")
+        print("=" * 72)
+        print(f"Observations        : {len(X)}")
+        print(f"Variables médicales : {X.shape[1]}")
+        print(f"Cas bénins (B=0)    : {(y == 0).sum()}")
+        print(f"Cas malins (M=1)    : {(y == 1).sum()}")
+        print("Identifiant ID      : exclu")
+        return X, y.astype(int)
+
+
+    def make_split(X, y, ratios, seed):
+        train_ratio, val_ratio, test_ratio = ratios
+        X_train, X_rest, y_train, y_rest = train_test_split(
+            X, y, train_size=train_ratio, random_state=seed, stratify=y
+        )
+        relative_test_size = test_ratio / (val_ratio + test_ratio)
+        X_val, X_test, y_val, y_test = train_test_split(
+            X_rest, y_rest, test_size=relative_test_size,
+            random_state=seed + 10000, stratify=y_rest
+        )
+        return {
+            "X_train": X_train.to_numpy(),
+            "X_val": X_val.to_numpy(),
+            "X_test": X_test.to_numpy(),
+            "y_train": y_train.to_numpy(),
+            "y_val": y_val.to_numpy(),
+            "y_test": y_test.to_numpy(),
+            "feature_names": list(X.columns),
+            "sizes": {
+                "train": len(y_train),
+                "validation": len(y_val),
+                "test": len(y_test),
+            },
         }
-        simulation_rows.append(row)
-        final_ann, final_scaler = sim_ann, sim_scaler
-        final_split = (X_sim_train, X_sim_val, X_sim_test)
 
-        print(
-            f"Simulation {simulation_id:02d}/30 | "
-            f"accuracy={row['accuracy']:.4f} | "
-            f"precision={row['precision']:.4f} | "
-            f"recall={row['recall']:.4f} | "
-            f"F1={row['f1_score']:.4f} | AUC={row['roc_auc']:.4f}"
+
+    # ============================================================
+    # 3. PIPELINES DES MODELES
+    # ============================================================
+
+    def build_pipeline(model_name, config, seed):
+        if model_name == "ANN":
+            estimator = MLPClassifier(
+                hidden_layer_sizes=(int(config["neurones"]),),
+                random_state=seed,
+                **ANN_PARAMS,
+            )
+            scaler = MinMaxScaler(feature_range=(-1, 1))
+        elif model_name == "KNN":
+            estimator = KNeighborsClassifier(
+                n_neighbors=int(config["k"]),
+                weights="distance",
+                metric="minkowski",
+                p=2,
+            )
+            scaler = MinMaxScaler(feature_range=(-1, 1))
+        elif model_name == "GradientBoosting":
+            estimator = GradientBoostingClassifier(
+                n_estimators=int(config["n_estimators"]),
+                learning_rate=float(config["learning_rate"]),
+                max_depth=int(config["max_depth"]),
+                random_state=seed,
+            )
+            # Le boosting d'arbres n'a pas besoin de normalisation.
+            scaler = "passthrough"
+        else:
+            raise ValueError(f"Modèle inconnu : {model_name}")
+
+        return Pipeline([("scaler", scaler), ("model", estimator)])
+
+
+    def candidate_configs():
+        candidates = []
+        for n in ANN_NEURONS:
+            candidates.append(("ANN", {"neurones": n}))
+        for k in KNN_NEIGHBORS:
+            candidates.append(("KNN", {"k": k}))
+        for index, cfg in enumerate(GB_CONFIGS, start=1):
+            candidates.append(("GradientBoosting", {"config_id": index, **cfg}))
+        return candidates
+
+
+    # ============================================================
+    # 4. COMPARAISON SUR VALIDATION
+    # ============================================================
+
+    def select_best_model(X, y):
+        print("\n" + "=" * 72)
+        print("ETAPE 1 - COMPARAISON ANN / KNN / GRADIENT BOOSTING")
+        print("=" * 72)
+        print("Même partitions et mêmes graines pour les trois modèles.")
+        print(f"Répétitions par configuration : {len(SELECTION_SEEDS)}")
+        print("Critère de sélection : accuracy moyenne de validation.")
+        print("Le jeu de test n'est pas utilisé.\n")
+
+        candidates = candidate_configs()
+        all_results = []
+
+        for partition_name, ratios in PARTITIONS.items():
+            print(f"\n--- Partition {partition_name} ---")
+            for model_name, config in candidates:
+                train_scores, val_scores = [], []
+
+                for seed in SELECTION_SEEDS:
+                    data = make_split(X, y, ratios, seed)
+                    pipe = build_pipeline(model_name, config, seed)
+                    pipe.fit(data["X_train"], data["y_train"])
+                    train_scores.append(
+                        accuracy_score(data["y_train"], pipe.predict(data["X_train"]))
+                    )
+                    val_scores.append(
+                        accuracy_score(data["y_val"], pipe.predict(data["X_val"]))
+                    )
+
+                row = {
+                    "partition": partition_name,
+                    "model": model_name,
+                    **config,
+                    "mean_train_accuracy": float(np.mean(train_scores)),
+                    "mean_validation_accuracy": float(np.mean(val_scores)),
+                    "std_validation_accuracy": float(np.std(val_scores, ddof=1)),
+                    "validation_scores": json.dumps(val_scores),
+                }
+                all_results.append(row)
+                config_label = ", ".join(f"{k}={v}" for k, v in config.items())
+                print(
+                    f"{model_name:<18} | {config_label:<48} | "
+                    f"val={row['mean_validation_accuracy']:.4f} "
+                    f"+/- {row['std_validation_accuracy']:.4f}"
+                )
+
+        results = pd.DataFrame(all_results)
+        ranked = results.sort_values(
+            ["mean_validation_accuracy", "std_validation_accuracy"],
+            ascending=[False, True],
+        ).reset_index(drop=True)
+
+        # Résumé : meilleure configuration de chaque modèle pour chaque partition.
+        best_per_family = (
+            ranked.sort_values(
+                ["mean_validation_accuracy", "std_validation_accuracy"],
+                ascending=[False, True],
+            )
+            .groupby(["partition", "model"], as_index=False)
+            .first()
+        )
+        best_per_family = best_per_family.sort_values(
+            ["partition", "mean_validation_accuracy"],
+            ascending=[True, False],
         )
 
-    simulations_path = OUTPUT_DIR / "wdbc_30_simulations_results.csv"
-    simulations_df = pd.DataFrame(simulation_rows)
-    simulations_df.to_csv(simulations_path, index=False)
+        results.to_csv(OUTPUT_DIR / "all_model_experiments.csv", index=False)
+        best_per_family.to_csv(
+            OUTPUT_DIR / "comparison_by_partition.csv", index=False
+        )
+        ranked.head(20).to_csv(OUTPUT_DIR / "top_configurations.csv", index=False)
 
-    metric_columns = [
-        "train_accuracy", "validation_accuracy", "accuracy",
-        "balanced_accuracy", "precision", "recall", "f1_score",
-        "roc_auc", "error_rate",
-    ]
-    summary = {
-        metric: {
-            "mean": float(simulations_df[metric].mean()),
-            "std": float(simulations_df[metric].std(ddof=1)),
+        print("\n" + "=" * 72)
+        print("MEILLEUR MODELE DE CHAQUE PARTITION (VALIDATION MOYENNE)")
+        print("=" * 72)
+        cols = ["partition", "model", "mean_validation_accuracy",
+                "std_validation_accuracy"]
+        print(best_per_family[cols].to_string(index=False))
+
+        best = ranked.iloc[0]
+        selected = {
+            "partition": str(best["partition"]),
+            "model": str(best["model"]),
+            "mean_validation_accuracy": float(best["mean_validation_accuracy"]),
+            "std_validation_accuracy": float(best["std_validation_accuracy"]),
         }
-        for metric in metric_columns
-    }
-    test_accuracy = summary["accuracy"]["mean"]
-    test_precision = summary["precision"]["mean"]
-    test_recall = summary["recall"]["mean"]
-    test_f1 = summary["f1_score"]["mean"]
-    test_auc = summary["roc_auc"]["mean"]
+        for key in ["neurones", "k", "config_id", "n_estimators",
+                    "learning_rate", "max_depth"]:
+            if key in best.index and pd.notna(best[key]):
+                value = best[key]
+                selected[key] = int(value) if key in {
+                    "neurones", "k", "config_id", "n_estimators", "max_depth"
+                } else float(value)
 
-    print("\\n========== WDBC 30-SIMULATION SUMMARY ==========")
-    for metric in metric_columns:
-        print(
-            f"{metric:22s}: mean={summary[metric]['mean']:.4f} "
-            f"+/- std={summary[metric]['std']:.4f}"
+        print("\nCONFIGURATION GLOBALEMENT RETENUE")
+        print(f"Partition : {selected['partition']}")
+        print(f"Modèle    : {selected['model']}")
+        print(f"Accuracy moyenne validation : "
+              f"{selected['mean_validation_accuracy']:.4f}")
+        print(f"Résultats détaillés : {OUTPUT_DIR}")
+        return selected, best_per_family, ranked
+
+
+    # ============================================================
+    # 5. ENTRAINEMENT FINAL
+    # ============================================================
+
+    def selected_config(selected):
+        if selected["model"] == "ANN":
+            return {"neurones": selected["neurones"]}
+        if selected["model"] == "KNN":
+            return {"k": selected["k"]}
+        return {
+            "n_estimators": selected["n_estimators"],
+            "learning_rate": selected["learning_rate"],
+            "max_depth": selected["max_depth"],
+        }
+
+
+    def train_final(X, y, selected):
+        print("\n" + "=" * 72)
+        print("ETAPE 2 - ENTRAINEMENT FINAL")
+        print("=" * 72)
+
+        ratios = PARTITIONS[selected["partition"]]
+        data = make_split(X, y, ratios, seed=2026)
+        print(f"Partition : {selected['partition']}")
+        print(f"Modèle    : {selected['model']}")
+        print(f"Tailles   : train={data['sizes']['train']}, "
+              f"validation={data['sizes']['validation']}, "
+              f"test={data['sizes']['test']}")
+
+        model_name = selected["model"]
+        config = selected_config(selected)
+
+        if model_name == "ANN":
+            models, val_scores = [], []
+            for i, seed in enumerate(FINAL_SEEDS, start=1):
+                pipe = build_pipeline("ANN", config, seed)
+                pipe.fit(data["X_train"], data["y_train"])
+                val_acc = accuracy_score(
+                    data["y_val"], pipe.predict(data["X_val"])
+                )
+                models.append(pipe)
+                val_scores.append(float(val_acc))
+                print(f"Réseau ANN {i:02d}/30 | validation accuracy={val_acc:.4f}")
+
+            val_prob = np.mean(
+                [m.predict_proba(data["X_val"]) for m in models], axis=0
+            )
+            val_pred = models[0].classes_[np.argmax(val_prob, axis=1)]
+            val_accuracy = accuracy_score(data["y_val"], val_pred)
+            print(f"Accuracy validation ensemble ANN : {val_accuracy:.4f}")
+            final_artifact = {
+                "model_type": "ANN_ensemble",
+                "models": models,
+                "feature_names": data["feature_names"],
+                "selected": selected,
+            }
+            test_prob = np.mean(
+                [m.predict_proba(data["X_test"]) for m in models], axis=0
+            )
+            classes = models[0].classes_
+        else:
+            model = build_pipeline(model_name, config, seed=2026)
+            model.fit(data["X_train"], data["y_train"])
+            val_pred = model.predict(data["X_val"])
+            val_accuracy = accuracy_score(data["y_val"], val_pred)
+            print(f"Accuracy validation {model_name} : {val_accuracy:.4f}")
+            final_artifact = {
+                "model_type": model_name,
+                "model": model,
+                "feature_names": data["feature_names"],
+                "selected": selected,
+            }
+            test_prob = model.predict_proba(data["X_test"])
+            classes = model.classes_
+
+        test_pred = classes[np.argmax(test_prob, axis=1)]
+        positive_index = list(classes).index(1)
+        malignant_prob = test_prob[:, positive_index]
+        return final_artifact, data, val_accuracy, test_pred, malignant_prob
+
+
+    # ============================================================
+    # 6. EVALUATION ET SAUVEGARDE
+    # ============================================================
+
+    def evaluate_and_save(X, selected, artifact, data, val_accuracy,
+                          test_pred, malignant_prob):
+        y_test = data["y_test"]
+        metrics = {
+            "accuracy": float(accuracy_score(y_test, test_pred)),
+            "precision_malignant": float(
+                precision_score(y_test, test_pred, pos_label=1, zero_division=0)
+            ),
+            "recall_malignant": float(
+                recall_score(y_test, test_pred, pos_label=1, zero_division=0)
+            ),
+            "f1_malignant": float(
+                f1_score(y_test, test_pred, pos_label=1, zero_division=0)
+            ),
+            "roc_auc": float(roc_auc_score(y_test, malignant_prob)),
+        }
+
+        print("\n" + "=" * 72)
+        print("ETAPE 3 - EVALUATION FINALE SUR TEST")
+        print("=" * 72)
+        for name, value in metrics.items():
+            print(f"{name:<25}: {value:.4f} ({value * 100:.2f} %)")
+
+        cm = confusion_matrix(y_test, test_pred, labels=[0, 1])
+        print("\nMatrice de confusion (lignes=réel, colonnes=prédit)")
+        print("                 Prédit B   Prédit M")
+        print(f"Réel B              {cm[0,0]:4d}       {cm[0,1]:4d}")
+        print(f"Réel M              {cm[1,0]:4d}       {cm[1,1]:4d}")
+
+        report = classification_report(
+            y_test, test_pred, labels=[0, 1],
+            target_names=["Benin (B)", "Malin (M)"], zero_division=0
+        )
+        print("\nRapport de classification\n" + report)
+
+        model_path = MODEL_DIR / "wdbc_best_model.joblib"
+        joblib.dump(artifact, model_path)
+
+        pd.DataFrame({
+            "y_true": y_test,
+            "y_pred": test_pred,
+            "probability_malignant": malignant_prob,
+        }).to_csv(OUTPUT_DIR / "test_predictions.csv", index=False)
+
+        pd.DataFrame(
+            cm, index=["Reel_B", "Reel_M"], columns=["Predit_B", "Predit_M"]
+        ).to_csv(OUTPUT_DIR / "confusion_matrix.csv")
+        (OUTPUT_DIR / "classification_report.txt").write_text(
+            report, encoding="utf-8"
         )
 
-    model_path = MODEL_DIR / "wdbc_taguchi_ann.joblib"
-    joblib.dump({
-        "scaler": final_scaler, "model": final_ann,
-        "feature_names": list(X.columns),
-        "target_mapping": {"B": 0, "M": 1},
-        "best_taguchi_config": best_config}, model_path)
+        summary = {
+            "dataset": "WDBC",
+            "observations": int(len(X)),
+            "features": int(X.shape[1]),
+            "ID_included": False,
+            "selected_model": selected["model"],
+            "selected_partition": selected["partition"],
+            "selected_parameters": selected_config(selected),
+            "selection_validation_mean": selected["mean_validation_accuracy"],
+            "final_validation_accuracy": float(val_accuracy),
+            "test_metrics": metrics,
+            "confusion_matrix": cm.tolist(),
+            "test_used_for_selection": False,
+            "artifact": str(model_path),
+        }
+        summary_path = OUTPUT_DIR / "final_summary.json"
+        summary_path.write_text(json.dumps(summary, indent=4), encoding="utf-8")
 
-    metrics_path = OUTPUT_DIR / "final_test_metrics.json"
-    with open(metrics_path, "w", encoding="utf-8") as f:
-        json.dump({
-            "number_of_simulations": N_SIMULATIONS,
-            "simulation_architecture": simulation_config,
-            "metrics_mean_std": summary,
-            "best_taguchi_config": best_config,
-            "results_csv": str(simulations_path.name),
-        }, f, indent=4)
+        try:
+            import mlflow
+            mlflow.set_tracking_uri(
+                f"sqlite:///{(ROOT / 'mlflow.db').as_posix()}"
+            )
+            mlflow.set_experiment("WDBC_ANN_KNN_GradientBoosting")
+            with mlflow.start_run(run_name="Best_model_comparison"):
+                mlflow.log_params({
+                    "selected_model": selected["model"],
+                    "partition": selected["partition"],
+                    "features": X.shape[1],
+                    "id_included": False,
+                    **{f"selected_{k}": v for k, v in selected_config(selected).items()},
+                })
+                mlflow.log_metrics({
+                    "selection_validation_mean": selected["mean_validation_accuracy"],
+                    "final_validation_accuracy": val_accuracy,
+                    **{f"test_{k}": v for k, v in metrics.items()},
+                })
+                for filename in [
+                    "all_model_experiments.csv",
+                    "comparison_by_partition.csv",
+                    "top_configurations.csv",
+                    "test_predictions.csv",
+                    "confusion_matrix.csv",
+                    "classification_report.txt",
+                    "final_summary.json",
+                ]:
+                    mlflow.log_artifact(str(OUTPUT_DIR / filename))
+                mlflow.log_artifact(str(model_path))
+            print("MLflow : résultats enregistrés.")
+        except ImportError:
+            print("MLflow non installé : fichiers locaux sauvegardés.")
 
-    with mlflow.start_run(run_name="WDBC_Taguchi_ANN_Final") as run:
-        mlflow.log_param("dataset", "WDBC")
-        mlflow.log_param("split", "70/15/15")
-        mlflow.log_param("random_state", RANDOM_STATE)
-        mlflow.log_param("number_of_features", X.shape[1])
-        mlflow.log_param("scaling", "MinMaxScaler(-1,1)")
-        mlflow.log_param("taguchi_design", "L9_4_factors_3_levels")
-        mlflow.log_param("taguchi_repeats", len(REPEATS))
-        for name, value in best_config.items():
-            mlflow.log_param(f"best_{name}", value)
-        mlflow.log_metric("best_mean_validation_accuracy",
-                          best_result["mean_validation_accuracy"])
-        mlflow.log_metric("best_taguchi_sn_ratio", best_result["sn_ratio"])
-        mlflow.log_metric("test_accuracy", test_accuracy)
-        mlflow.log_metric("test_precision", test_precision)
-        mlflow.log_metric("test_recall", test_recall)
-        mlflow.log_metric("test_f1_score", test_f1)
-        mlflow.log_metric("test_roc_auc_mean_30_runs", test_auc)
-        mlflow.log_param("final_simulations", N_SIMULATIONS)
-        mlflow.log_param("final_hidden_neurons", 15)
-        for metric_name, values in summary.items():
-            mlflow.log_metric(f"{metric_name}_mean_30_runs", values["mean"])
-            mlflow.log_metric(f"{metric_name}_std_30_runs", values["std"])
-        mlflow.log_artifact(str(simulations_path))
-        mlflow.log_artifact(str(OUTPUT_DIR / "taguchi_results.csv"))
-        mlflow.log_artifact(str(metrics_path))
-        mlflow.log_artifact(str(OUTPUT_DIR / "train.csv"))
-        mlflow.log_artifact(str(OUTPUT_DIR / "validation.csv"))
-        mlflow.log_artifact(str(OUTPUT_DIR / "test.csv"))
-        mlflow.log_artifact(str(OUTPUT_DIR / "preprocessing_pipeline.pkl"))
-        mlflow.log_artifact(str(model_path))
-        mlflow.set_tag("model_type", "ANN")
-        mlflow.set_tag("optimization_method", "Taguchi")
+        print(f"\nComparaison par partition : {OUTPUT_DIR / 'comparison_by_partition.csv'}")
+        print(f"Toutes les expériences    : {OUTPUT_DIR / 'all_model_experiments.csv'}")
+        print(f"Résumé final              : {summary_path}")
+        print(f"Modèle final              : {model_path}")
+        print("\nATTENTION : le score test est celui du modèle sélectionné, "
+              "pas une preuve que ce modèle sera toujours le meilleur.")
 
-    print("\n========== WDBC PIPELINE FINISHED ==========")
-    print("Train samples     :", len(X_train))
-    print("Validation samples:", len(X_val))
-    print("Test samples      :", len(X_test))
-    print("Input features    :", X.shape[1])
-    print("Best ANN config   :", best_config)
-    print(f"Mean test accuracy (30 runs): {test_accuracy:.4f}")
-    print("30-run CSV         :", simulations_path)
-    return {"best_config": best_config, "simulation_config": simulation_config,
-            "test_accuracy_mean": test_accuracy, "test_f1_mean": test_f1,
-            "test_auc_mean": test_auc, "simulation_results": simulations_df}
 
+    X, y = load_dataset()
+    selected, _, _ = select_best_model(X, y)
+    artifact, data, val_accuracy, test_pred, malignant_prob = train_final(
+        X, y, selected
+    )
+    evaluate_and_save(
+        X, selected, artifact, data, val_accuracy, test_pred, malignant_prob
+    )
+    print("\\n" + "=" * 72)
+    print("WDBC PIPELINE TERMINE")
+    print("=" * 72)
+    print(f"Meilleur modèle : {selected['model']}")
+    print(f"Partition       : {selected['partition']}")
+    print("Le test n'a pas servi à choisir le modèle.")
+    return {"selected_model": selected["model"],
+            "selected_partition": selected["partition"],
+            "validation_accuracy": selected["mean_validation_accuracy"]}
 
 # ==========================================================================
 #  PART B — WPBC PIPELINE  (v4 — all improvements)
@@ -793,47 +949,26 @@ def plot_imputer_comparison(summary, show=True):
     _finish(fig, "02_imputer_comparison", show)
 
 
-# ---- B.7 pipelines (10 models + Voting) ----------------------------------
+# ---- B.7 pipelines (4 models + Voting) ----------------------------------
 # MODEL_SPECS: name -> (estimator_class, params, supports_class_weight)
 # For "Voting", class is None and third element is the string "special".
 MODEL_SPECS = {
+    # Five compact, complementary models suited to the small WPBC cohort.
     "LogisticRegression": (LogisticRegression, dict(max_iter=5000), True),
     "SVM_RBF":            (SVC, dict(kernel="rbf", probability=True), True),
-    "RandomForest":       (RandomForestClassifier, dict(n_estimators=200, n_jobs=1), True),
-    "GradientBoosting":   (GradientBoostingClassifier, dict(), False),
-    "ANN_MLP":            (MLPClassifier, dict(hidden_layer_sizes=(15,), max_iter=2000), False),
-    "KNN":                (KNeighborsClassifier, dict(n_neighbors=5), False),
-    "ExtraTrees":         (ExtraTreesClassifier, dict(n_estimators=200, n_jobs=1), True),
-    "AdaBoost":           (AdaBoostClassifier, dict(n_estimators=100), False),
-    "GaussianNB":         (GaussianNB, dict(), False),
-    "DecisionTree":       (DecisionTreeClassifier, dict(max_depth=5), True),
-    "Voting":             (None, dict(), "special"),    #  11th model
+    "ExtraTrees":          (ExtraTreesClassifier, dict(n_estimators=200, n_jobs=1), True),
+    "GaussianNB":          (GaussianNB, dict(), False),
+    "Voting":              (None, dict(), "special"),
 }
 
 PARAM_GRIDS = {
-    "LogisticRegression": {"clf__C": [0.01, 0.03, 0.1, 0.3, 1, 3, 10]},
+    "LogisticRegression": {"clf__C": [0.03, 0.1, 0.3, 1, 3, 10]},
     "SVM_RBF":            {"clf__C": [0.1, 1, 10],
                            "clf__gamma": ["scale", 0.01, 0.001]},
-    "RandomForest":       {"clf__max_depth": [None, 3, 5],
-                           "clf__min_samples_leaf": [1, 3, 5],
-                           "clf__max_features": ["sqrt", 0.3]},
-    "GradientBoosting":   {"clf__n_estimators": [100, 200],
-                           "clf__learning_rate": [0.03, 0.1],
-                           "clf__max_depth": [2, 3],
-                           "clf__subsample": [0.8, 1.0]},
-    "ANN_MLP":            {"clf__hidden_layer_sizes": [(5,), (10,), (15,), (20,)],
-                           "clf__alpha": [1e-4, 1e-3, 1e-2, 1e-1],
-                           "clf__learning_rate_init": [0.001, 0.01]},
-    "KNN":                {"clf__n_neighbors": [3, 5, 7, 10, 15],
-                           "clf__weights": ["uniform", "distance"]},
     "ExtraTrees":         {"clf__max_depth": [None, 3, 5, 10],
                            "clf__min_samples_leaf": [1, 3, 5],
                            "clf__max_features": ["sqrt", 0.3]},
-    "AdaBoost":           {"clf__n_estimators": [50, 100, 200],
-                           "clf__learning_rate": [0.1, 0.5, 1.0]},
     "GaussianNB":         {"clf__var_smoothing": [1e-9, 1e-8, 1e-7]},
-    "DecisionTree":       {"clf__max_depth": [3, 5, 7, 10],
-                           "clf__min_samples_leaf": [1, 3, 5]},
     "Voting":             {"clf__weights": [None, [1, 1, 1], [2, 1, 2], [1, 1, 2]]},
 }
 
@@ -1541,7 +1676,7 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
     plot_imputer_comparison(imp_summary, show=show)
     state.update(imputer_summary=imp_summary, imputer_name=imputer_name)
 
-    _banner(f"STEP 7-8  CV GRID: 11 MODELS (10 + Voting) x STRATEGIES x "
+    _banner(f"STEP 7-8  CV GRID: 5 MODELS x STRATEGIES x "
             f"FEATURE SELECTION {fs_options}")
     cv_folds = run_cv_grid(X_train, y_train, imputer_name,
                            n_repeats=n_rep,
@@ -1549,7 +1684,7 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
     cv_summary = summarize_cv(cv_folds)
     best_per_model = rank_models(select_best_config(cv_summary))
 
-    print("\n>>> Best config per model (11 finalists):")
+    print("\n>>> Best config per model (5 finalists):")
     print(best_per_model[
         ["model", "strategy", "k_features", "f1", "recall", "precision",
          "roc_auc", "average_precision", "final_rank_score"]
@@ -1685,8 +1820,8 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
 
 
 
-#========
-#  PART C — ISPY2 PIPELINE
+# ==========================================================================
+#  PART C — ISPY2 PIPELINE (methodology adapted from the user's attached file)
 # ==========================================================================
 
 ISPY2_DATA_CANDIDATES = [
@@ -1697,6 +1832,11 @@ ISPY2_DATA_CANDIDATES = [
 ISPY2_OUTPUT_DIR = PROJECT_ROOT / "data" / "processed" / "ispy2"
 ISPY2_FIG_DIR = PROJECT_ROOT / "reports" / "figures_ispy2"
 ISPY2_MODEL_DIR = PROJECT_ROOT / "models"
+
+ISPY2_NUMERIC_FEATURES = ["Age_at_Screening"]
+ISPY2_CATEGORICAL_FEATURES = ["Arm", "HR", "HER2", "MP"]
+ISPY2_FEATURES = ISPY2_NUMERIC_FEATURES + ISPY2_CATEGORICAL_FEATURES
+ISPY2_TARGET = "pCR"
 
 
 def find_ispy2_data_path(path=None):
@@ -1709,351 +1849,367 @@ def find_ispy2_data_path(path=None):
         if candidate.exists():
             return candidate
     raise FileNotFoundError(
-        "ISPY2 CSV not found. Place "
-        "'ISPY2-Imaging-Cohort-1-Clinical-Data.csv' in data/raw "
-        "or pass --ispy2-data with its full path."
+        "ISPY2 CSV not found. Put ISPY2-Imaging-Cohort-1-Clinical-Data.csv "
+        "inside data/raw or pass --ispy2-data with its full path."
     )
 
 
-def _ispy2_target(series):
-    values = series.astype(str).str.strip().str.lower()
-    mapping = {
-        "1": 1, "1.0": 1, "yes": 1, "true": 1, "pcr": 1,
-        "0": 0, "0.0": 0, "no": 0, "false": 0, "non-pcr": 0,
-    }
-    target = values.map(mapping)
-    if target.isna().any():
-        unknown = sorted(values[target.isna()].unique().tolist())
-        raise ValueError(f"Unexpected values in pCR target: {unknown}")
-    return target.astype(int)
+ISPY2_IMPUTER_NAMES = ["KNN", "RandomForest_Iterative", "ExtraTrees_Iterative"]
 
 
-def _ispy2_make_preprocessor(X):
-    categorical = X.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
-    numeric = [c for c in X.columns if c not in categorical]
+def make_ispy2_pipeline(classifier, imputer_name="KNN"):
+    """Encode ISPY2 predictors, impute encoded missing values, then classify."""
+    encode = ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), ISPY2_NUMERIC_FEATURES),
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+             ISPY2_CATEGORICAL_FEATURES),
+        ],
+        remainder="drop",
+        sparse_threshold=0.0,
+    )
 
-    numeric_pipe = Pipeline([
-        ("imputer", IterativeImputer(
+    if imputer_name == "KNN":
+        imputer = KNNImputer(n_neighbors=10)
+    elif imputer_name == "RandomForest_Iterative":
+        imputer = IterativeImputer(
+            estimator=RandomForestRegressor(
+                n_estimators=120, min_samples_leaf=2,
+                max_features=0.9, n_jobs=1,
+                random_state=RANDOM_STATE,
+            ),
+            max_iter=10,
+            initial_strategy="mean",
+            random_state=RANDOM_STATE,
+            skip_complete=True,
+        )
+    elif imputer_name == "ExtraTrees_Iterative":
+        imputer = IterativeImputer(
             estimator=ExtraTreesRegressor(
-                n_estimators=120, min_samples_leaf=2, max_features=0.9,
-                n_jobs=1, random_state=RANDOM_STATE),
-            max_iter=8, initial_strategy="constant", fill_value=0.0,
-            random_state=RANDOM_STATE, skip_complete=True, tol=1e-3)),
-        ("scaler", StandardScaler()),
+                n_estimators=120, min_samples_leaf=2,
+                max_features=0.9, n_jobs=1,
+                random_state=RANDOM_STATE,
+            ),
+            max_iter=10,
+            initial_strategy="mean",
+            random_state=RANDOM_STATE,
+            skip_complete=True,
+        )
+    else:
+        raise ValueError(f"Unknown ISPY2 imputer: {imputer_name}")
+
+    return Pipeline([
+        ("encode", encode),
+        ("imputer", imputer),
+        ("classifier", classifier),
     ])
-    categorical_pipe = Pipeline([
-        ("imputer", PredictiveCategoricalImputer(
-            n_estimators=160, random_state=RANDOM_STATE)),
-        ("onehot", OneHotEncoder(handle_unknown="ignore")),
-    ])
-    transformer = ColumnTransformer([
-        ("numeric", numeric_pipe, numeric),
-        ("categorical", categorical_pipe, categorical),
-    ], sparse_threshold=0.0)
-    return transformer, numeric, categorical
 
 
 def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
     """
-    ISPY2 clinical classification: predict pCR from baseline clinical fields.
-    Patient_ID and Arm are excluded. Arm is excluded by default because it
-    represents treatment assignment and may create target leakage depending
-    on the intended prediction time.
+    ISPY2 pCR classification using the attached methodology:
+    5 clinical predictors, KNN imputation, four tuned classifiers,
+    nested cross-validation (outer 5x2, inner 3-fold), one final test.
     """
+    from sklearn.metrics import (
+        ConfusionMatrixDisplay, RocCurveDisplay, precision_score,
+        recall_score, f1_score, balanced_accuracy_score,
+    )
 
-    if use_mlflow:
-        import mlflow
-
-    output_dir = ISPY2_OUTPUT_DIR
-    fig_dir = ISPY2_FIG_DIR
-    model_dir = ISPY2_MODEL_DIR
-    for folder in (output_dir, fig_dir, model_dir):
+    for folder in (ISPY2_OUTPUT_DIR, ISPY2_FIG_DIR, ISPY2_MODEL_DIR):
         folder.mkdir(parents=True, exist_ok=True)
 
     path = find_ispy2_data_path(data_path)
     df = pd.read_csv(path)
-    required = {"pCR"}
-    missing_required = required - set(df.columns)
-    if missing_required:
-        raise ValueError(f"Missing required ISPY2 columns: {sorted(missing_required)}")
 
-    if len(df) < 30:
-        raise ValueError(f"ISPY2 dataset is unexpectedly small: {df.shape}")
+    missing = [c for c in ["Patient_ID", ISPY2_TARGET] + ISPY2_FEATURES
+               if c not in df.columns]
+    if missing:
+        raise ValueError(f"Missing ISPY2 columns: {missing}")
 
-    df = df.dropna(subset=["pCR"]).copy()
-    y = _ispy2_target(df["pCR"])
-    excluded = [c for c in ["Patient_ID", "Arm", "pCR"] if c in df.columns]
-    X = df.drop(columns=excluded).copy()
+    df = df[["Patient_ID", ISPY2_TARGET] + ISPY2_FEATURES].copy()
+    duplicate_count = int(df.duplicated().sum())
+    df = df.drop_duplicates()
+    df["Arm"] = df["Arm"].astype("string").str.strip().astype(object)
+    df["Age_at_Screening"] = pd.to_numeric(
+        df["Age_at_Screening"], errors="coerce")
+    df[ISPY2_TARGET] = pd.to_numeric(df[ISPY2_TARGET], errors="coerce")
+    df = df.dropna(subset=[ISPY2_TARGET]).copy()
 
-    # Treat clinical categorical fields as categories even if stored as numbers.
-    # Convert pandas nullable values (pd.NA) to numpy.nan: sklearn imputers
-    # expect a consistent missing-value marker for object/categorical columns.
-    categorical_fields = [
-        "HR", "HER2", "MP", "Race", "menopausal_status", "ethnicity"
-    ]
-    for col in categorical_fields:
-        if col in X.columns:
-            values = X[col].astype(object)
-            X[col] = values.where(pd.notna(values), np.nan)
-            X[col] = X[col].replace({
-                "": np.nan, " ": np.nan, "NA": np.nan, "N/A": np.nan,
-                "nan": np.nan, "None": np.nan
-            })
+    if not df[ISPY2_TARGET].isin([0, 1]).all():
+        raise ValueError("The pCR column must contain only 0 and 1.")
+    df[ISPY2_TARGET] = df[ISPY2_TARGET].astype(int)
 
-    # Normalize missing values in every remaining object column as well.
-    for col in X.select_dtypes(include=["object", "category"]).columns:
-        values = X[col].astype(object)
-        values = values.replace({
-            "": np.nan, " ": np.nan, "NA": np.nan, "N/A": np.nan,
-            "nan": np.nan, "None": np.nan
-        })
-        X[col] = values.where(pd.notna(values), np.nan)
+    for col in ["HR", "HER2", "MP"]:
+        values = pd.to_numeric(df[col], errors="coerce")
+        invalid = values.notna() & ~values.isin([0, 1])
+        if invalid.any():
+            raise ValueError(f"{col} must contain only 0/1 or missing values.")
+        df[col] = values.map(lambda x: str(int(x)) if pd.notna(x) else np.nan)
 
-    if X.shape[1] == 0:
-        raise ValueError("No predictor columns remain after excluding identifiers and target.")
-    if y.nunique() != 2:
-        raise ValueError(f"pCR must contain two classes; found {y.value_counts().to_dict()}")
+    X = df[ISPY2_FEATURES].copy()
+    y = df[ISPY2_TARGET].copy()
 
-    print("\n" + "=" * 70)
-    print("RUNNING ISPY2 PIPELINE — pCR CLASSIFICATION")
+    print("\\n" + "=" * 70)
+    print("ISPY2 — pCR CLASSIFICATION")
     print("=" * 70)
     print("Dataset:", path)
-    print("Shape:", df.shape)
-    print("Predictors:", list(X.columns))
-    print("Excluded columns:", excluded)
-    print("Class distribution:")
-    print(y.value_counts().sort_index().rename(index={0: "No pCR", 1: "pCR"}))
-    print("Missing values:", int(X.isna().sum().sum()))
+    print("Shape after cleaning:", df.shape)
+    print("Duplicates removed:", duplicate_count)
+    print("Features:", ISPY2_FEATURES)
+    print("Class distribution:", y.value_counts().sort_index().to_dict())
+    print("Missing values before imputation:", int(X.isna().sum().sum()))
 
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=42, stratify=y
+        X, y, test_size=0.20, random_state=RANDOM_STATE, stratify=y
     )
-    preprocessor, numeric_cols, categorical_cols = _ispy2_make_preprocessor(X_train)
+    baseline_accuracy = float((y_train.mode().iloc[0] == y_test).mean())
+    print("Train:", X_train.shape, "| Test:", X_test.shape)
+    print(f"Baseline test accuracy (majority class): {baseline_accuracy:.3f}")
 
-    # Six models are compared ONLY for ISPY2, as requested.
-    model_specs = {
-        "LogisticRegression": LogisticRegression(max_iter=3000, class_weight="balanced"),
-        "KNN": KNeighborsClassifier(n_neighbors=5),
-        "SVM_RBF": SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42),
-        "DecisionTree": DecisionTreeClassifier(class_weight="balanced", random_state=42),
-        "RandomForest": RandomForestClassifier(
-            n_estimators=300, class_weight="balanced", random_state=42, n_jobs=-1
+    models = {
+        "Logistic_Regression": (
+            LogisticRegression(max_iter=2000, random_state=RANDOM_STATE),
+            {"classifier__C": [0.03, 0.1, 0.3, 1, 3]},
         ),
-        "ANN_MLP": MLPClassifier(
-            hidden_layer_sizes=(32, 16), max_iter=1500, early_stopping=True,
-            random_state=42
+        "Random_Forest": (
+            RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE),
+            {"classifier__min_samples_leaf": [10, 20, 30],
+             "classifier__max_depth": [3, 5, None]},
+        ),
+        "SVM": (
+            SVC(probability=True, random_state=RANDOM_STATE),
+            {"classifier__C": [0.3, 1, 3],
+             "classifier__gamma": ["scale", 0.05, 0.2]},
+        ),
+        "ANN_MLP": (
+            MLPClassifier(max_iter=2000, random_state=RANDOM_STATE,
+                          early_stopping=True),
+            {"classifier__hidden_layer_sizes": [(8,), (15,)],
+             "classifier__alpha": [0.1, 1.0, 3.0]},
         ),
     }
 
-    cv_splits = 3 if fast else 5
-    cv_repeats = 1 if fast else 3
-    cv = RepeatedStratifiedKFold(
-        n_splits=cv_splits, n_repeats=cv_repeats, random_state=42
+    outer_cv = RepeatedStratifiedKFold(
+        n_splits=3 if fast else 5,
+        n_repeats=1 if fast else 2,
+        random_state=RANDOM_STATE,
+    )
+    inner_cv = StratifiedKFold(
+        n_splits=3, shuffle=True, random_state=RANDOM_STATE
     )
     scoring = {
         "accuracy": "accuracy",
-        "precision": make_scorer(precision_score, zero_division=0),
-        "recall": make_scorer(recall_score, zero_division=0),
-        "f1": make_scorer(f1_score, zero_division=0),
         "roc_auc": "roc_auc",
-        "average_precision": "average_precision",
+        "recall": "recall",
+        "f1": "f1",
+        "precision": "precision",
         "balanced_accuracy": "balanced_accuracy",
     }
 
-    rows = []
-    fitted_models = {}
-    print("\nCROSS-VALIDATION")
-    for name, estimator in model_specs.items():
-        pipe = Pipeline([
-            ("preprocessor", clone(preprocessor)),
-            ("classifier", estimator),
-        ])
-        result = cross_validate(
-            pipe, X_train, y_train, cv=cv, scoring=scoring,
-            n_jobs=1, error_score="raise"
-        )
-        row = {"model": name}
-        for metric in scoring:
-            values = result[f"test_{metric}"]
-            row[metric] = float(np.mean(values))
-            row[f"{metric}_std"] = float(np.std(values))
-        rows.append(row)
-        print(
-            f"{name:<22} F1={row['f1']:.3f} "
-            f"Recall={row['recall']:.3f} AUC={row['roc_auc']:.3f} "
-            f"AP={row['average_precision']:.3f}"
-        )
+    if use_mlflow:
+        import mlflow
+        mlflow.set_tracking_uri("sqlite:///mlflow.db")
+        mlflow.set_experiment("ISPY2-Comparaison-4-modeles")
 
-    cv_results = pd.DataFrame(rows).sort_values(
-        ["f1", "roc_auc", "average_precision"], ascending=False
+    rows, fitted, fold_scores = [], {}, {}
+    print("\\nComparing 3 imputation methods with 4 classifiers")
+    for imputer_name in ISPY2_IMPUTER_NAMES:
+        print(f"\\n===== IMPUTATION: {imputer_name} =====")
+        for name, (estimator, grid) in models.items():
+            print(f"\\nModel: {name}")
+            pipeline = make_ispy2_pipeline(estimator, imputer_name)
+            search = GridSearchCV(
+                pipeline, grid, cv=inner_cv, scoring="accuracy", refit=True,
+                n_jobs=1,
+            )
+            cv_results = cross_validate(
+                search, X_train, y_train, cv=outer_cv, scoring=scoring,
+                n_jobs=1, error_score="raise",
+            )
+            fold_scores[(name, imputer_name)] = cv_results["test_accuracy"]
+            cv_accuracy = float(np.mean(cv_results["test_accuracy"]))
+            cv_std = float(np.std(cv_results["test_accuracy"]))
+            cv_auc = float(np.mean(cv_results["test_roc_auc"]))
+            cv_recall = float(np.mean(cv_results["test_recall"]))
+
+            search.fit(X_train, y_train)
+            best_pipeline = search.best_estimator_
+            probabilities = best_pipeline.predict_proba(X_test)[:, 1]
+            predictions = best_pipeline.predict(X_test)
+            test_metrics = {
+                "test_accuracy": float(accuracy_score(y_test, predictions)),
+                "test_balanced_accuracy": float(balanced_accuracy_score(y_test, predictions)),
+                "test_precision": float(precision_score(y_test, predictions, zero_division=0)),
+                "test_recall": float(recall_score(y_test, predictions, zero_division=0)),
+                "test_f1": float(f1_score(y_test, predictions, zero_division=0)),
+                "test_roc_auc": float(roc_auc_score(y_test, probabilities)),
+            }
+            print("Best parameters:", search.best_params_)
+            print(f"CV accuracy: {cv_accuracy:.3f} +/- {cv_std:.3f} | "
+                  f"CV AUC: {cv_auc:.3f} | CV recall: {cv_recall:.3f}")
+            print("Test:", {k.replace("test_", ""): round(v, 3)
+                            for k, v in test_metrics.items()})
+
+            rows.append({
+                "Model": name,
+                "Imputer": imputer_name,
+                "CV_Accuracy": cv_accuracy,
+                "CV_Std": cv_std,
+                "CV_AUC": cv_auc,
+                "CV_Recall": cv_recall,
+                **test_metrics,
+                "best_params": str(search.best_params_),
+            })
+            fitted[(name, imputer_name)] = best_pipeline
+
+            if use_mlflow:
+                with mlflow.start_run(run_name=f"{name}_{imputer_name}"):
+                    mlflow.log_params({
+                        "model_name": name,
+                        "imputation": imputer_name,
+                        "features": ",".join(ISPY2_FEATURES),
+                        "outer_cv": f"RepeatedStratifiedKFold_{5 if not fast else 3}x{2 if not fast else 1}",
+                        "inner_cv": "StratifiedKFold_3",
+                        "random_state": RANDOM_STATE,
+                        **{k.replace("classifier__", "best_"): str(v)
+                           for k, v in search.best_params_.items()},
+                    })
+                    mlflow.log_metrics({
+                        "cv_accuracy_mean": cv_accuracy,
+                        "cv_accuracy_std": cv_std,
+                        "cv_roc_auc_mean": cv_auc,
+                        "cv_recall_mean": cv_recall,
+                        **test_metrics,
+                    })
+
+    results_df = pd.DataFrame(rows).sort_values(
+        ["CV_Accuracy", "CV_AUC"], ascending=False
     ).reset_index(drop=True)
-    best_name = cv_results.iloc[0]["model"]
-    final_model = Pipeline([
-        ("preprocessor", clone(preprocessor)),
-        ("classifier", clone(model_specs[best_name])),
-    ])
-    final_model.fit(X_train, y_train)
+    best_name = str(results_df.iloc[0]["Model"])
+    best_imputer = str(results_df.iloc[0]["Imputer"])
+    best_pipeline = fitted[(best_name, best_imputer)]
+    best_predictions = best_pipeline.predict(X_test)
+    best_probabilities = best_pipeline.predict_proba(X_test)[:, 1]
+    cm = confusion_matrix(y_test, best_predictions)
 
-    # --------------------------------------------------
-    # OPTIMISATION DU SEUIL AVEC OUT-OF-FOLD PREDICTIONS
-    # --------------------------------------------------
-    threshold_cv = StratifiedKFold(
-        n_splits=5,
-        shuffle=True,
-        random_state=42
-    )
-
-    oof_probabilities = cross_val_predict(
-        clone(final_model),
-        X_train,
-        y_train,
-        cv=threshold_cv,
-        method="predict_proba",
-        n_jobs=1
-    )[:, 1]
-
-    threshold_rows = []
-    for threshold in np.arange(0.05, 0.96, 0.05):
-        oof_predictions = (oof_probabilities >= threshold).astype(int)
-        threshold_rows.append({
-            "threshold": round(float(threshold), 2),
-            "precision": precision_score(y_train, oof_predictions, zero_division=0),
-            "recall": recall_score(y_train, oof_predictions, zero_division=0),
-            "f1": f1_score(y_train, oof_predictions, zero_division=0)
-        })
-
-    threshold_table = pd.DataFrame(threshold_rows)
-    best_idx = threshold_table["f1"].idxmax()
-    best_threshold = float(threshold_table.loc[best_idx, "threshold"])
-
-    print("\nOPTIMIZED DECISION THRESHOLD")
-    print(f"Best threshold (OOF): {best_threshold:.2f}")
-    print(threshold_table.to_string(index=False))
-
-    # --------------------------------------------------
-    # FINAL TEST EVALUATION
-    # --------------------------------------------------
-    probabilities = final_model.predict_proba(X_test)[:, 1]
-    predictions = (probabilities >= best_threshold).astype(int)
-
-    metrics = {
-        "accuracy": accuracy_score(y_test, predictions),
-        "balanced_accuracy": balanced_accuracy_score(y_test, predictions),
-        "precision": precision_score(y_test, predictions, zero_division=0),
-        "recall": recall_score(y_test, predictions, zero_division=0),
-        "f1": f1_score(y_test, predictions, zero_division=0),
-        "roc_auc": roc_auc_score(y_test, probabilities),
-        "average_precision": average_precision_score(y_test, probabilities),
-        "mcc": matthews_corrcoef(y_test, predictions),
-        "threshold": best_threshold
-    }
-    cm = confusion_matrix(y_test, predictions)
-
-    print("\nBEST MODEL:", best_name)
-    print(f"TEST METRICS (threshold={best_threshold:.2f}):")
-    for metric, value in metrics.items():
-        print(f"{metric:<20}: {value:.4f}")
-    print("Confusion matrix:")
-    print(cm)
-    print("Classification report:")
+    print("\\n" + "=" * 70)
+    print("ISPY2 MODEL COMPARISON")
+    print("=" * 70)
+    display_cols = [
+        "Model", "Imputer", "CV_Accuracy", "CV_Std", "CV_AUC", "CV_Recall",
+        "test_accuracy", "test_precision", "test_recall", "test_f1",
+        "test_roc_auc",
+    ]
+    print(results_df[display_cols].round(3).to_string(index=False))
+    print("\\nBest combination by nested-CV accuracy:",
+          best_name, "| Imputer:", best_imputer)
+    print("Confusion matrix:\\n", cm)
     print(classification_report(
-        y_test, predictions, target_names=["No pCR", "pCR"], zero_division=0
+        y_test, best_predictions, target_names=["No pCR", "pCR"],
+        zero_division=0,
     ))
 
-    cv_results.to_csv(output_dir / "cv_model_comparison.csv", index=False)
-    pd.DataFrame([metrics]).to_csv(output_dir / "test_metrics.csv", index=False)
-    with open(output_dir / "classification_report.txt", "w", encoding="utf-8") as f:
+    results_path = ISPY2_OUTPUT_DIR / "model_comparison.csv"
+    metrics_path = ISPY2_OUTPUT_DIR / "best_test_metrics.json"
+    report_path = ISPY2_OUTPUT_DIR / "classification_report.txt"
+    model_path = ISPY2_MODEL_DIR / "ispy2_best_pipeline.joblib"
+    results_df.to_csv(results_path, index=False)
+    with open(metrics_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "best_model": best_name,
+            "best_imputer": best_imputer,
+            "selection_metric": "nested_CV_accuracy",
+            "test_metrics": results_df.iloc[0][[
+                "test_accuracy", "test_balanced_accuracy", "test_precision",
+                "test_recall", "test_f1", "test_roc_auc"
+            ]].to_dict(),
+            "features": ISPY2_FEATURES,
+            "baseline_test_accuracy": baseline_accuracy,
+            "confusion_matrix": cm.tolist(),
+        }, f, indent=4, default=float)
+    with open(report_path, "w", encoding="utf-8") as f:
         f.write(classification_report(
-            y_test, predictions, target_names=["No pCR", "pCR"], zero_division=0
+            y_test, best_predictions,
+            target_names=["No pCR", "pCR"], zero_division=0,
         ))
-        f.write("\nConfusion matrix:\n")
-        f.write(np.array2string(cm))
-    model_path = model_dir / "ispy2_pcr_model.joblib"
+        f.write("\\nConfusion matrix:\\n" + np.array2string(cm))
     joblib.dump({
-        "model": final_model,
-        "threshold": best_threshold,
-        "threshold_table": threshold_table,
-        "test_probabilities": probabilities,
-        "test_predictions": predictions,
-        "y_test": y_test,
+        "model": best_pipeline,
+        "feature_names": ISPY2_FEATURES,
         "target_mapping": {"No pCR": 0, "pCR": 1},
-        "excluded_columns": excluded,
-        "threshold": best_threshold,
         "best_model": best_name,
+        "best_imputer": best_imputer,
     }, model_path)
 
     fig, ax = plt.subplots(figsize=(8, 5))
-    plot_data = cv_results.sort_values("f1", ascending=True)
-    ax.barh(plot_data["model"], plot_data["f1"])
-    ax.set_xlabel("Mean cross-validation F1-score")
-    ax.set_title("ISPY2 model comparison — pCR")
+    plot_data = results_df.sort_values("CV_Accuracy")
+    ax.barh(plot_data["Model"], plot_data["CV_Accuracy"],
+            xerr=plot_data["CV_Std"], capsize=4)
+    ax.axvline(baseline_accuracy, color="red", linestyle="--",
+               label=f"Majority baseline = {baseline_accuracy:.3f}")
+    ax.set_xlabel("Nested cross-validation accuracy")
+    ax.set_title("ISPY2 — comparison of models and imputers")
+    ax.legend()
     fig.tight_layout()
-    fig.savefig(fig_dir / "01_model_comparison_f1.png", dpi=160, bbox_inches="tight")
+    comparison_fig = ISPY2_FIG_DIR / "model_comparison.png"
+    fig.savefig(comparison_fig, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+    for name, fitted_model in fitted.items():
+        RocCurveDisplay.from_estimator(
+            fitted_model, X_test, y_test, ax=ax, name=name
+        )
+    ax.plot([0, 1], [0, 1], "k--", label="Chance")
+    ax.set_title("ISPY2 — ROC curves on the test set")
+    ax.legend(loc="lower right")
+    fig.tight_layout()
+    roc_fig = ISPY2_FIG_DIR / "roc_curves.png"
+    fig.savefig(roc_fig, dpi=160, bbox_inches="tight")
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(5, 4))
-    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False,
-                xticklabels=["No pCR", "pCR"], yticklabels=["No pCR", "pCR"], ax=ax)
-    ax.set_xlabel("Predicted")
-    ax.set_ylabel("Actual")
-    ax.set_title("ISPY2 confusion matrix")
+    ConfusionMatrixDisplay(
+        confusion_matrix=cm, display_labels=["No pCR", "pCR"]
+    ).plot(ax=ax, colorbar=False)
+    ax.set_title(f"ISPY2 — confusion matrix ({best_name})")
     fig.tight_layout()
-    fig.savefig(fig_dir / "02_confusion_matrix.png", dpi=160, bbox_inches="tight")
+    cm_fig = ISPY2_FIG_DIR / "best_confusion_matrix.png"
+    fig.savefig(cm_fig, dpi=160, bbox_inches="tight")
     plt.close(fig)
 
     if use_mlflow:
-        mlflow.set_tracking_uri("sqlite:///mlflow.db")
-        mlflow.set_experiment("ISPY2_pCR_Classification")
-        with mlflow.start_run(run_name=f"ISPY2_{best_name}") as run:
+        with mlflow.start_run(run_name=f"ISPY2_best_{best_name}"):
             mlflow.log_param("dataset", "ISPY2")
             mlflow.log_param("target", "pCR")
             mlflow.log_param("best_model", best_name)
-            mlflow.log_param("test_size", 0.20)
-            mlflow.log_param("cv", f"RepeatedStratifiedKFold_{cv_splits}x{cv_repeats}")
-            mlflow.log_param("excluded_columns", ",".join(excluded))
-            mlflow.log_param("numeric_features", ",".join(numeric_cols))
-            mlflow.log_param("categorical_features", ",".join(categorical_cols))
-            mlflow.log_param("threshold", best_threshold)
-            for metric, value in metrics.items():
-                mlflow.log_metric(f"test_{metric}", float(value))
-            for _, row in cv_results.iterrows():
-                with mlflow.start_run(run_name=f"CV_{row['model']}", nested=True):
-                    mlflow.log_param("model", row["model"])
-                    for metric in scoring:
-                        mlflow.log_metric(f"cv_{metric}", float(row[metric]))
-                        mlflow.log_metric(f"cv_{metric}_std", float(row[f"{metric}_std"]))
+            mlflow.log_param("best_imputer", best_imputer)
+            mlflow.log_param("features", ",".join(ISPY2_FEATURES))
+            mlflow.log_param("imputation", best_imputer)
+            for metric, value in results_df.iloc[0][[
+                "test_accuracy", "test_balanced_accuracy", "test_precision",
+                "test_recall", "test_f1", "test_roc_auc"
+            ]].items():
+                mlflow.log_metric(metric, float(value))
             for artifact in [
-                output_dir / "cv_model_comparison.csv",
-                output_dir / "test_metrics.csv",
-                output_dir / "classification_report.txt",
-                fig_dir / "01_model_comparison_f1.png",
-                fig_dir / "02_confusion_matrix.png",
-                model_path,
+                results_path, metrics_path, report_path, model_path,
+                comparison_fig, roc_fig, cm_fig,
             ]:
                 mlflow.log_artifact(str(artifact))
-            mlflow.set_tag("target_definition", "pCR clinical response")
-            mlflow.set_tag("arm_excluded", "true")
-            print("ISPY2 MLflow run id:", run.info.run_id)
 
-    print("\nISPY2 PIPELINE FINISHED")
-    print("Results:", output_dir)
-    print("Figures:", fig_dir)
+    print("\\nISPY2 pipeline finished.")
+    print("Tables:", ISPY2_OUTPUT_DIR)
+    print("Figures:", ISPY2_FIG_DIR)
     print("Model:", model_path)
     return {
         "best_model": best_name,
-        "cv_results": cv_results,
-        "test_metrics": metrics,
+        "best_imputer": best_imputer,
+        "cv_results": results_df,
         "confusion_matrix": cm,
-        "model": final_model,
-        "threshold": best_threshold,
-        "threshold_table": threshold_table,
-        "test_probabilities": probabilities,
-        "test_predictions": predictions,
-        "y_test": y_test,
+        "test_metrics": results_df.iloc[0][display_cols].to_dict(),
+        "model": best_pipeline,
     }
-
-
-
 
 
 # ==========================================================================
@@ -2085,7 +2241,7 @@ def main():
 
     use_mlflow = not args.no_mlflow
     if not args.only_wpbc and not args.only_ispy2:
-        _global_banner("PIPELINE 1/3 — WDBC (Taguchi + ANN)")
+        _global_banner("PIPELINE 1/3 — WDBC (ANN + KNN + Gradient Boosting)")
         run_wdbc_pipeline()
 
     if not args.only_wdbc and not args.only_ispy2:
