@@ -1,0 +1,3 @@
+noise_level_sd,prediction_agreement,changed_prediction_rate,mean_absolute_probability_change,accuracy_after_perturbation
+0.01,1.0,0.0,4.710035553351352e-06,0.7309644670050761
+0.05,1.0,0.0,2.6395898820320395e-05,0.7309644670050761

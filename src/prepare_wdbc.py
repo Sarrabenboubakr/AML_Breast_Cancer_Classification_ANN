@@ -87,231 +87,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ==========================================================================
-#  XAI — SHAP + LIME (post-training; does not alter model fitting)
-# ==========================================================================
-def run_xai_analysis(dataset_name, predict_proba_fn, X_train, X_test, output_dir,
-                     positive_class_name, max_background=40, max_explain=20):
-    """Run SHAP and LIME on original columns using a numeric, reversible view.
-
-    Categorical values are encoded only for the explainers and decoded before
-    calling the fitted sklearn pipeline. Constant columns are excluded from
-    LIME perturbations to avoid scipy's truncated-normal scale=0 error.
-    This function does not refit or modify the predictive model.
-    """
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    X_train = pd.DataFrame(X_train).reset_index(drop=True).copy()
-    X_test = pd.DataFrame(X_test).reset_index(drop=True).copy()
-    if X_train.empty or X_test.empty:
-        print(f"[XAI:{dataset_name}] Empty train/test data; skipped.")
-        return []
-
-    # Detect categorical columns from their actual dtype. In ISPY2, Arm/HR/
-    # HER2/MP are explicitly strings; in WPBC the clinical predictors are numeric.
-    categorical_cols = [
-        c for c in X_train.columns
-        if (pd.api.types.is_object_dtype(X_train[c])
-            or isinstance(X_train[c].dtype, pd.CategoricalDtype)
-            or pd.api.types.is_bool_dtype(X_train[c]))
-    ]
-    numeric_cols = [c for c in X_train.columns if c not in categorical_cols]
-
-    # Stable categorical mappings learned from TRAIN only; missing values get
-    # their own category so they cannot collide with the first observed class.
-    category_values = {}
-    category_to_code = {}
-    for col in categorical_cols:
-        vals = X_train[col].astype(object).where(X_train[col].notna(), "__XAI_MISSING__")
-        cats = list(pd.unique(vals))
-        if "__XAI_MISSING__" not in cats:
-            cats.append("__XAI_MISSING__")
-        category_values[col] = cats
-        category_to_code[col] = {v: i for i, v in enumerate(cats)}
-
-    def encode_frame(frame):
-        out = pd.DataFrame(index=frame.index)
-        for col in X_train.columns:
-            if col in categorical_cols:
-                vals = frame[col].astype(object).where(
-                    frame[col].notna(), "__XAI_MISSING__")
-                mapping = category_to_code[col]
-                out[col] = vals.map(mapping).fillna(mapping["__XAI_MISSING__"]).astype(float)
-            else:
-                out[col] = pd.to_numeric(frame[col], errors="coerce")
-        return out.astype(float)
-
-    def decode_frame(array):
-        arr = np.asarray(array, dtype=float)
-        if arr.ndim == 1:
-            arr = arr.reshape(1, -1)
-        frame = pd.DataFrame(index=np.arange(len(arr)), columns=X_train.columns)
-        for j, col in enumerate(X_train.columns):
-            if col in categorical_cols:
-                cats = category_values[col]
-                decoded = []
-                for value in arr[:, j]:
-                    idx = int(np.clip(np.rint(value), 0, len(cats) - 1))
-                    item = cats[idx]
-                    decoded.append(np.nan if item == "__XAI_MISSING__" else item)
-                frame[col] = decoded
-            else:
-                frame[col] = pd.to_numeric(pd.Series(arr[:, j]), errors="coerce")
-        return frame
-
-    X_train_num = encode_frame(X_train)
-    X_test_num = encode_frame(X_test)
-    rng = np.random.RandomState(42)
-    bg_idx = rng.choice(len(X_train_num), size=min(max_background, len(X_train_num)),
-                        replace=False)
-    exp_idx = np.arange(min(max_explain, len(X_test_num)))
-    background = X_train_num.iloc[bg_idx].copy()
-    explain_data = X_test_num.iloc[exp_idx].copy()
-    generated = []
-
-    def predict_positive(data):
-        frame = decode_frame(data)
-        probabilities = np.asarray(predict_proba_fn(frame), dtype=float)
-        if probabilities.ndim != 2 or probabilities.shape[1] < 2:
-            raise ValueError("predict_proba must return two class-probability columns.")
-        return probabilities[:, 1]
-
-    # SHAP uses the same numeric representation as LIME. Category codes are
-    # decoded before prediction, so the classifier always receives original data.
-    try:
-        import shap
-        masker = shap.maskers.Independent(background.to_numpy())
-        explainer = shap.Explainer(predict_positive, masker, algorithm="permutation",
-                                   feature_names=list(X_train.columns))
-        max_evals = max(2 * X_train.shape[1] + 1, 2 * X_train.shape[1] + 5)
-        shap_values = explainer(explain_data.to_numpy(), max_evals=max_evals)
-
-        plt.figure(figsize=(10, 7))
-        shap.plots.beeswarm(shap_values, max_display=min(20, X_train.shape[1]), show=False)
-        plt.title(f"{dataset_name} — SHAP summary ({positive_class_name})")
-        plt.tight_layout()
-        path = output_dir / f"{dataset_name.lower()}_shap_summary.png"
-        plt.savefig(path, dpi=180, bbox_inches="tight")
-        plt.close()
-        generated.append(path)
-
-        plt.figure(figsize=(9, 6))
-        shap.plots.bar(shap_values, max_display=min(20, X_train.shape[1]), show=False)
-        plt.title(f"{dataset_name} — SHAP global importance")
-        plt.tight_layout()
-        path = output_dir / f"{dataset_name.lower()}_shap_bar.png"
-        plt.savefig(path, dpi=180, bbox_inches="tight")
-        plt.close()
-        generated.append(path)
-
-        try:
-            plt.figure(figsize=(10, 6))
-            shap.plots.waterfall(shap_values[0],
-                                 max_display=min(15, X_train.shape[1]), show=False)
-            plt.tight_layout()
-            path = output_dir / f"{dataset_name.lower()}_shap_waterfall.png"
-            plt.savefig(path, dpi=180, bbox_inches="tight")
-            plt.close()
-            generated.append(path)
-        except Exception as exc:
-            plt.close("all")
-            print(f"[XAI:{dataset_name}] SHAP waterfall skipped: {exc}")
-        print(f"[XAI:{dataset_name}] SHAP explanations saved.")
-    except ImportError:
-        print(f"[XAI:{dataset_name}] SHAP is not installed; run: pip install shap")
-    except Exception as exc:
-        plt.close("all")
-        print(f"[XAI:{dataset_name}] SHAP failed (pipeline continues): {exc}")
-
-    # LIME requires finite numeric data. Fill numeric NaNs with TRAIN medians
-    # for perturbation generation; the fitted model's own imputer remains intact.
-    try:
-        from lime.lime_tabular import LimeTabularExplainer
-        lime_train = X_train_num.copy()
-        lime_test = X_test_num.iloc[exp_idx].copy()
-        numeric_fill = {}
-        for col in numeric_cols:
-            median = pd.to_numeric(lime_train[col], errors="coerce").median()
-            if not np.isfinite(median):
-                median = 0.0
-            numeric_fill[col] = float(median)
-            lime_train[col] = pd.to_numeric(lime_train[col], errors="coerce").fillna(median)
-            lime_test[col] = pd.to_numeric(lime_test[col], errors="coerce").fillna(median)
-
-        # Remove constant/nearly constant columns from LIME: scipy's truncated
-        # normal sampler requires a strictly positive scale parameter.
-        active_cols = []
-        for col in X_train.columns:
-            vals = pd.to_numeric(lime_train[col], errors="coerce").to_numpy(dtype=float)
-            if np.isfinite(vals).all() and np.nanstd(vals) > 1e-8:
-                active_cols.append(col)
-        if not active_cols:
-            raise ValueError("No variable feature remains for LIME after removing constants.")
-
-        train_lime = lime_train[active_cols].to_numpy(dtype=float)
-        test_lime = lime_test[active_cols].to_numpy(dtype=float)
-        lime_categorical_features = [i for i, col in enumerate(active_cols)
-                                     if col in categorical_cols]
-        lime_categorical_names = {}
-        for i, col in enumerate(active_cols):
-            if col in categorical_cols:
-                lime_categorical_names[i] = {
-                    j: str(value) for j, value in enumerate(category_values[col])
-                }
-
-        # Reconstruct a complete original-row frame; unchanged/dropped features
-        # retain the selected test patient's original values.
-        base_row = X_test.iloc[int(exp_idx[0])].copy()
-        def lime_predict(array):
-            arr = np.asarray(array, dtype=float)
-            frame = pd.DataFrame([base_row.to_dict()] * len(arr))
-            for j, col in enumerate(active_cols):
-                if col in categorical_cols:
-                    cats = category_values[col]
-                    decoded = []
-                    for value in arr[:, j]:
-                        item = cats[int(np.clip(np.rint(value), 0, len(cats) - 1))]
-                        decoded.append(np.nan if item == "__XAI_MISSING__" else item)
-                    frame[col] = decoded
-                else:
-                    frame[col] = arr[:, j]
-            return np.asarray(predict_proba_fn(frame), dtype=float)
-
-        explainer = LimeTabularExplainer(
-            training_data=train_lime,
-            feature_names=active_cols,
-            class_names=["Classe négative", positive_class_name],
-            categorical_features=lime_categorical_features,
-            categorical_names=lime_categorical_names,
-            mode="classification", discretize_continuous=True,
-            random_state=42,
-        )
-        explanation = explainer.explain_instance(
-            test_lime[0], lime_predict,
-            num_features=min(15, len(active_cols)), labels=(1,), num_samples=3000,
-        )
-        path = output_dir / f"{dataset_name.lower()}_lime_local.html"
-        explanation.save_to_file(str(path))
-        fig = explanation.as_pyplot_figure(label=1)
-        fig.set_size_inches(10, 6)
-        fig.tight_layout()
-        png_path = output_dir / f"{dataset_name.lower()}_lime_local.png"
-        fig.savefig(png_path, dpi=180, bbox_inches="tight")
-        plt.close(fig)
-        generated.extend([path, png_path])
-        print(f"[XAI:{dataset_name}] LIME local explanation saved.")
-    except ImportError:
-        print(f"[XAI:{dataset_name}] LIME is not installed; run: pip install lime")
-    except Exception as exc:
-        plt.close("all")
-        print(f"[XAI:{dataset_name}] LIME failed (pipeline continues): {exc}")
-
-    if generated:
-        pd.DataFrame({"artifact": [str(x) for x in generated]}).to_csv(
-            output_dir / "xai_artifacts.csv", index=False)
-    return generated
-
-
-# ==========================================================================
 #  PART A — WDBC PIPELINE (ANN + KNN + GRADIENT BOOSTING)
 #  Méthodologie intégrée depuis le fichier fourni par l'utilisateur.
 # ==========================================================================
@@ -795,17 +570,7 @@ def run_wdbc_pipeline():
     evaluate_and_save(
         X, selected, artifact, data, val_accuracy, test_pred, malignant_prob
     )
-    X_train_xai = pd.DataFrame(data["X_train"], columns=data["feature_names"])
-    X_test_xai = pd.DataFrame(data["X_test"], columns=data["feature_names"])
-    def wdbc_predict_proba(frame):
-        if artifact["model_type"] == "ANN_ensemble":
-            return np.mean([m.predict_proba(frame.to_numpy()) for m in artifact["models"]], axis=0)
-        return artifact["model"].predict_proba(frame.to_numpy())
-    run_xai_analysis(
-        "WDBC", wdbc_predict_proba, X_train_xai, X_test_xai,
-        ROOT / "reports" / "xai" / "wdbc", "Malin (M)"
-    )
-    print("\n" + "=" * 72)
+    print("\\n" + "=" * 72)
     print("WDBC PIPELINE TERMINE")
     print("=" * 72)
     print(f"Meilleur modèle : {selected['model']}")
@@ -813,7 +578,10 @@ def run_wdbc_pipeline():
     print("Le test n'a pas servi à choisir le modèle.")
     return {"selected_model": selected["model"],
             "selected_partition": selected["partition"],
-            "validation_accuracy": selected["mean_validation_accuracy"]}
+            "validation_accuracy": selected["mean_validation_accuracy"],
+            "artifact": artifact,
+            "X_test": pd.DataFrame(data["X_test"], columns=data["feature_names"]),
+            "y_test": pd.Series(data["y_test"], name="target")}
 
 # ==========================================================================
 #  PART B — WPBC PIPELINE  (v4 — all improvements)
@@ -2004,12 +1772,6 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
         test_proba=proba,
     )
 
-    # XAI post-training: keep the selected WPBC pipeline unchanged.
-    run_xai_analysis(
-        "WPBC", final_model.predict_proba, X_train, X_test,
-        PROJECT_ROOT / "reports" / "xai" / "wpbc", "Récidive"
-    )
-
     # ----  STEP 11b: MULTI-SPLIT STABILITY (10 random splits) -----------
     _banner(f"STEP 11b  MULTI-SPLIT STABILITY ({MULTI_SPLIT_N} splits)")
     df_multi = multi_split_evaluation(
@@ -2053,6 +1815,10 @@ def run_pipeline(data_path=None, fast=False, use_mlflow=USE_MLFLOW,
     save_artifacts(state)
     if use_mlflow:
         log_to_mlflow(state)
+    # Expose held-out predictions for post-hoc diagnostics only; no refit or tuning.
+    state["model"] = state["final_model"]
+    state["y_pred"] = (state["model"].predict_proba(state["X_test"])[:, 1]
+                       >= RECOMMENDED_THRESHOLD).astype(int)
     print("\nWPBC PIPELINE FINISHED.")
     print(" -", OUTPUT_DIR)
     print(" -", FIG_DIR)
@@ -2332,10 +2098,6 @@ def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
     best_pipeline = fitted[(best_name, best_imputer)]
     best_predictions = best_pipeline.predict(X_test)
     best_probabilities = best_pipeline.predict_proba(X_test)[:, 1]
-    run_xai_analysis(
-        "ISPY2", best_pipeline.predict_proba, X_train, X_test,
-        ISPY2_FIG_DIR.parent / "xai" / "ispy2", "pCR"
-    )
     cm = confusion_matrix(y_test, best_predictions)
 
     print("\\n" + "=" * 70)
@@ -2454,7 +2216,363 @@ def run_ispy2_pipeline(data_path=None, fast=False, use_mlflow=True):
         "confusion_matrix": cm,
         "test_metrics": results_df.iloc[0][display_cols].to_dict(),
         "model": best_pipeline,
+        "X_test": X_test.copy(),
+        "y_test": y_test.copy(),
+        "y_pred": best_predictions.copy(),
+        "y_prob": best_probabilities.copy(),
     }
+
+
+
+# ==========================================================================
+#  PART E — POST-HOC TRUST, FAIRNESS AND ROBUSTNESS (NO MODEL RETRAINING)
+# ==========================================================================
+
+def evaluate_group_fairness(y_true, y_pred, groups, min_group_size=5):
+    """Descriptive group metrics; groups must be supplied explicitly by the caller."""
+    from sklearn.metrics import confusion_matrix
+    frame = pd.DataFrame({"y_true": np.asarray(y_true), "y_pred": np.asarray(y_pred),
+                          "group": pd.Series(groups).astype("string").fillna("Missing").to_numpy()})
+    rows = []
+    for group, part in frame.groupby("group", dropna=False):
+        if len(part) < min_group_size:
+            continue
+        tn, fp, fn, tp = confusion_matrix(part.y_true, part.y_pred, labels=[0, 1]).ravel()
+        rows.append({"group": str(group), "n": len(part),
+                     "positive_rate": float(part.y_true.mean()),
+                     "selection_rate": float(part.y_pred.mean()),
+                     "TPR_recall": float(tp / (tp + fn)) if tp + fn else np.nan,
+                     "FPR": float(fp / (fp + tn)) if fp + tn else np.nan,
+                     "precision": float(tp / (tp + fp)) if tp + fp else np.nan})
+    return pd.DataFrame(rows)
+
+
+def evaluate_prediction_robustness(model, X_test, y_test=None, noise_levels=(0.01, 0.05), random_state=42):
+    """Perturb numeric inputs by a fraction of training/test SD; categorical inputs stay unchanged."""
+    X = pd.DataFrame(X_test).copy()
+    numeric = X.select_dtypes(include=[np.number]).columns.tolist()
+    if not numeric:
+        return pd.DataFrame(), pd.DataFrame()
+    baseline_pred = np.asarray(model.predict(X))
+    baseline_prob = (np.asarray(model.predict_proba(X))[:, 1]
+                     if hasattr(model, "predict_proba") else None)
+    rng = np.random.default_rng(random_state)
+    rows, details = [], []
+    scales = X[numeric].std(ddof=0).replace(0, 1).fillna(1)
+    for level in noise_levels:
+        Xn = X.copy()
+        noise = rng.normal(0, float(level), size=(len(Xn), len(numeric))) * scales.to_numpy()
+        Xn.loc[:, numeric] = Xn[numeric].to_numpy(dtype=float) + noise
+        pred = np.asarray(model.predict(Xn))
+        agreement = float(np.mean(pred == baseline_pred))
+        row = {"noise_level_sd": float(level), "prediction_agreement": agreement,
+               "changed_prediction_rate": 1.0 - agreement}
+        if baseline_prob is not None:
+            prob = np.asarray(model.predict_proba(Xn))[:, 1]
+            row["mean_absolute_probability_change"] = float(np.mean(np.abs(prob - baseline_prob)))
+        if y_test is not None:
+            row["accuracy_after_perturbation"] = float(accuracy_score(y_test, pred))
+        rows.append(row)
+        details.append(pd.DataFrame({"baseline_prediction": baseline_pred, "perturbed_prediction": pred,
+                                     "prediction_changed": baseline_pred != pred,
+                                     "noise_level_sd": float(level)}))
+    return pd.DataFrame(rows), pd.concat(details, ignore_index=True)
+
+
+def run_fairness_and_robustness(model, X_test, y_test, dataset_name, threshold=0.5):
+    """Exécute les diagnostics post-hoc sans réentraîner ni modifier le modèle.
+
+    Fairness : groupes présents dans les variables de test (âge si disponible,
+    puis variables catégorielles explicites). Les résultats restent descriptifs.
+    Robustness : bruit gaussien léger sur les seules variables numériques.
+    """
+    from sklearn.metrics import accuracy_score
+
+    root = PROJECT_ROOT / "reports"
+    fair_dir = root / "fairness"
+    robust_dir = root / "robustness"
+    fair_dir.mkdir(parents=True, exist_ok=True)
+    robust_dir.mkdir(parents=True, exist_ok=True)
+
+    X = X_test.copy() if isinstance(X_test, pd.DataFrame) else pd.DataFrame(X_test)
+    y = np.asarray(y_test).astype(int)
+    names = list(X.columns)
+    probability_fn = _xai_probability_function(model, names)
+
+    class _PredictionAdapter:
+        def predict_proba(self, values):
+            return probability_fn(values)
+        def predict(self, values):
+            return (np.asarray(self.predict_proba(values))[:, -1] >= threshold).astype(int)
+
+    adapter = _PredictionAdapter()
+    y_pred = adapter.predict(X)
+
+    # Fairness: only evaluate groups actually available in the held-out features.
+    candidate_groups = []
+    for col in X.columns:
+        low = str(col).lower()
+        if low in {"age", "age_at_screening", "hr", "her2", "mp", "arm", "gender", "sex", "race"}:
+            if low in {"age", "age_at_screening"}:
+                numeric_age = pd.to_numeric(X[col], errors="coerce")
+                groups = pd.cut(numeric_age, bins=[-np.inf, 40, 55, np.inf],
+                                labels=["<=40", "41-55", ">55"])
+                group_label = f"{col}_group"
+            else:
+                groups = X[col].astype("string").fillna("Missing")
+                group_label = str(col)
+            candidate_groups.append((group_label, groups))
+
+    fairness_frames = []
+    for group_name, groups in candidate_groups:
+        metrics = evaluate_group_fairness(y, y_pred, groups, min_group_size=5)
+        if not metrics.empty:
+            metrics.insert(0, "group_variable", group_name)
+            fairness_frames.append(metrics)
+    if fairness_frames:
+        fairness_df = pd.concat(fairness_frames, ignore_index=True)
+        fairness_df.to_csv(fair_dir / f"{dataset_name}_fairness.csv", index=False)
+        print(f"[FAIRNESS] {dataset_name}: {len(fairness_df)} lignes sauvegardées.")
+    else:
+        fairness_df = pd.DataFrame(columns=["group_variable", "group", "n", "positive_rate", "selection_rate", "TPR_recall", "FPR", "precision"])
+        fairness_df.to_csv(fair_dir / f"{dataset_name}_fairness.csv", index=False)
+        print(f"[FAIRNESS] {dataset_name}: aucun attribut de groupe exploitable dans X_test; analyse non concluante.")
+
+    robustness_df, robustness_details = evaluate_prediction_robustness(
+        adapter, X, y_test=y, noise_levels=(0.01, 0.05), random_state=42
+    )
+    robustness_df.to_csv(robust_dir / f"{dataset_name}_robustness_summary.csv", index=False)
+    robustness_details.to_csv(robust_dir / f"{dataset_name}_robustness_details.csv", index=False)
+    print(f"[ROBUSTNESS] {dataset_name}: résultats sauvegardés dans {robust_dir}.")
+    return {"fairness": fairness_df, "robustness": robustness_df,
+            "y_pred": y_pred, "accuracy": float(accuracy_score(y, y_pred))}
+
+
+def build_prediction_trust_table(model, X_test, threshold=0.5):
+    """Expose model probabilities and a transparent uncertainty band without changing predictions."""
+    X = pd.DataFrame(X_test).copy()
+    if not hasattr(model, "predict_proba"):
+        raise TypeError("The selected estimator does not expose predict_proba().")
+    probabilities = np.asarray(model.predict_proba(X))[:, 1]
+    return pd.DataFrame({
+        "probability_class_1": probabilities,
+        "decision_at_existing_threshold": (probabilities >= threshold).astype(int),
+        "distance_to_threshold": np.abs(probabilities - threshold),
+        "uncertainty_flag_10pct": (np.abs(probabilities - threshold) <= 0.10),
+    }, index=X.index)
+
+# ===========================================================================
+#  PART X — XAI (SHAP + LIME + PDP/ICE + PERMUTATION + TRUST)
+#  Analyse post-hoc : aucun réentraînement et aucune modification des modèles.
+# ===========================================================================
+
+XAI_DIR = PROJECT_ROOT / "reports" / "xai"
+
+
+def _xai_probability_function(artifact, feature_names):
+    """Construit predict_proba en conservant les colonnes pour les pipelines mixtes."""
+    def predict_proba(values):
+        if isinstance(values, pd.DataFrame):
+            frame = values.copy()
+        else:
+            arr = np.asarray(values)
+            if arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            frame = pd.DataFrame(arr, columns=feature_names)
+        if isinstance(artifact, dict) and "models" in artifact:
+            models = artifact["models"]
+            probs = [np.asarray(m.predict_proba(frame)) for m in models]
+            return np.mean(probs, axis=0)
+        model = artifact.get("model") if isinstance(artifact, dict) and "model" in artifact else artifact
+        return np.asarray(model.predict_proba(frame))
+    return predict_proba
+
+
+def _xai_positive_probability(probabilities, artifact):
+    """Récupère la probabilité de la classe 1, même si l'ordre des classes varie."""
+    classes = None
+    if isinstance(artifact, dict) and "models" in artifact and artifact["models"]:
+        classes = getattr(artifact["models"][0], "classes_", None)
+    else:
+        model = artifact.get("model") if isinstance(artifact, dict) and "model" in artifact else artifact
+        classes = getattr(model, "classes_", None)
+        if classes is None and hasattr(model, "named_steps"):
+            classes = getattr(model, "classes_", None)
+    if classes is not None and 1 in list(classes):
+        return np.asarray(probabilities)[:, list(classes).index(1)]
+    return np.asarray(probabilities)[:, -1]
+
+
+def run_xai(artifact, X_test, y_test, dataset_name, threshold=0.5,
+            max_explanations=60, permutation_repeats=5):
+    """Produit les explications XAI sur le jeu de test déjà réservé."""
+    X = X_test.copy() if isinstance(X_test, pd.DataFrame) else pd.DataFrame(X_test)
+    X = X.reset_index(drop=True)
+    y = np.asarray(y_test).astype(int)
+    if len(X) != len(y):
+        raise ValueError(f"{dataset_name}: X_test et y_test n'ont pas la même longueur.")
+    if X.empty or X.shape[1] == 0:
+        print(f"[XAI] {dataset_name}: jeu de test vide, analyse ignorée.")
+        return
+
+    XAI_DIR.mkdir(parents=True, exist_ok=True)
+    names = list(X.columns)
+    predict_proba = _xai_probability_function(artifact, names)
+    positive_proba = lambda z: _xai_positive_probability(predict_proba(z), artifact)
+    print(f"\n{'=' * 70}\n XAI — {dataset_name.upper()}\n{'=' * 70}")
+
+    # 1) Trust dashboard
+    try:
+        prob = positive_proba(X)
+        trust = pd.DataFrame({
+            "y_true": y,
+            "probability_class_1": prob,
+            "prediction": (prob >= threshold).astype(int),
+            "distance_to_threshold": np.abs(prob - threshold),
+            "uncertain_10pct": np.abs(prob - threshold) <= 0.10,
+        })
+        trust.to_csv(XAI_DIR / f"{dataset_name}_trust_dashboard.csv", index=False)
+        print(f"Trust dashboard : OK ({int(trust['uncertain_10pct'].sum())} cas proches du seuil)")
+    except Exception as exc:
+        print(f"Trust dashboard ignoré : {exc}")
+
+    # 2) Permutation importance (compatible avec DataFrame et variables catégorielles)
+    importance = None
+    try:
+        baseline = roc_auc_score(y, positive_proba(X)) if len(np.unique(y)) == 2 else np.nan
+        rng = np.random.default_rng(42)
+        rows = []
+        for col in names:
+            drops = []
+            for _ in range(permutation_repeats):
+                permuted = X.copy()
+                permuted[col] = rng.permutation(permuted[col].to_numpy())
+                score = roc_auc_score(y, positive_proba(permuted)) if len(np.unique(y)) == 2 else np.nan
+                drops.append(baseline - score)
+            rows.append({"feature": col, "importance_mean": float(np.nanmean(drops)),
+                         "importance_std": float(np.nanstd(drops, ddof=1)) if len(drops) > 1 else 0.0})
+        importance = pd.DataFrame(rows).sort_values("importance_mean", ascending=False)
+        importance.to_csv(XAI_DIR / f"{dataset_name}_permutation_importance.csv", index=False)
+        top = importance.head(15).iloc[::-1]
+        fig, ax = plt.subplots(figsize=(9, 6))
+        ax.barh(top["feature"], top["importance_mean"], xerr=top["importance_std"])
+        ax.set_xlabel("Diminution du ROC-AUC après permutation")
+        ax.set_title(f"{dataset_name} — Permutation importance")
+        fig.tight_layout(); fig.savefig(XAI_DIR / f"{dataset_name}_permutation_importance.png", dpi=150)
+        plt.close(fig)
+        print("Permutation importance : OK")
+    except Exception as exc:
+        print(f"Permutation importance ignorée : {exc}")
+
+    # 3) SHAP : limité aux variables numériques ; les pipelines catégoriels restent supportés par LIME/permutation.
+    try:
+        import shap
+        numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+        if not numeric_cols:
+            raise ValueError("Aucune variable numérique disponible pour SHAP KernelExplainer.")
+        Xn = X[numeric_cols].astype(float)
+        rng = np.random.default_rng(42)
+        sample_n = min(max_explanations, len(Xn))
+        sample_idx = rng.choice(len(Xn), size=sample_n, replace=False)
+        background = Xn.iloc[rng.choice(len(Xn), size=min(30, len(Xn)), replace=False)]
+        def numeric_predict(arr):
+            frame = X.iloc[:len(arr)].copy() if False else X.iloc[0:0].copy()
+            for col in names:
+                if col in numeric_cols:
+                    continue
+                # Les variables non numériques sont maintenues à leur modalité la plus fréquente.
+                mode = X[col].mode(dropna=True)
+                frame[col] = [mode.iloc[0] if len(mode) else "Missing"] * len(arr)
+            numeric_frame = pd.DataFrame(arr, columns=numeric_cols)
+            for col in numeric_cols:
+                frame[col] = numeric_frame[col].to_numpy()
+            return positive_proba(frame[names])
+        explainer = shap.KernelExplainer(numeric_predict, background.to_numpy())
+        shap_values = explainer.shap_values(Xn.iloc[sample_idx].to_numpy(), nsamples=100)
+        if isinstance(shap_values, list):
+            shap_values = shap_values[-1]
+        shap_values = np.asarray(shap_values)
+        if shap_values.ndim == 3:
+            shap_values = shap_values[:, :, -1]
+        mean_abs = np.abs(shap_values).mean(axis=0)
+        shap_imp = pd.DataFrame({"feature": numeric_cols, "mean_abs_shap": mean_abs}).sort_values("mean_abs_shap", ascending=False)
+        shap_imp.to_csv(XAI_DIR / f"{dataset_name}_shap_global_importance.csv", index=False)
+        fig, ax = plt.subplots(figsize=(9, 6))
+        view = shap_imp.head(15).iloc[::-1]
+        ax.barh(view.feature, view.mean_abs_shap)
+        ax.set_xlabel("Mean |SHAP|"); ax.set_title(f"{dataset_name} — SHAP global importance")
+        fig.tight_layout(); fig.savefig(XAI_DIR / f"{dataset_name}_shap_global_bar.png", dpi=150)
+        plt.close(fig)
+        print(f"SHAP : OK ({sample_n} observations, variables numériques)")
+    except Exception as exc:
+        print(f"SHAP ignoré : {exc}")
+
+    # 4) LIME : supporte les colonnes numériques et catégorielles encodées en valeurs de catégories.
+    try:
+        from lime.lime_tabular import LimeTabularExplainer
+        # LIME requiert une matrice numérique. Les catégories sont encodées temporairement,
+        # puis reconverties avant l'appel au modèle ; le modèle d'origine n'est pas modifié.
+        encoded = X.copy()
+        category_maps = {}
+        categorical_indices = []
+        for idx, col in enumerate(names):
+            if not pd.api.types.is_numeric_dtype(encoded[col]):
+                codes, uniques = pd.factorize(encoded[col].astype("string").fillna("Missing"))
+                category_maps[col] = list(uniques)
+                encoded[col] = codes.astype(float)
+                categorical_indices.append(idx)
+        training_matrix = encoded.to_numpy(dtype=float)
+        def lime_predict(matrix):
+            frame = pd.DataFrame(matrix, columns=names)
+            for col, categories in category_maps.items():
+                codes = np.rint(frame[col]).astype(int).clip(0, max(len(categories)-1, 0))
+                frame[col] = [categories[i] for i in codes]
+            for col in names:
+                if col not in category_maps:
+                    frame[col] = pd.to_numeric(frame[col], errors="coerce")
+            return predict_proba(frame[names])
+        explainer = LimeTabularExplainer(training_matrix, feature_names=names,
+            class_names=["classe_0", "classe_1"], categorical_features=categorical_indices,
+            mode="classification", discretize_continuous=True, random_state=42)
+        for i in range(min(3, len(X))):
+            explanation = explainer.explain_instance(training_matrix[i], lime_predict,
+                num_features=min(12, len(names)), labels=(1,))
+            explanation.save_to_file(str(XAI_DIR / f"{dataset_name}_lime_patient_{i+1}.html"))
+        print("LIME : OK (jusqu'à 3 explications individuelles)")
+    except Exception as exc:
+        print(f"LIME ignoré : {exc} — installez lime avec: py -3.12 -m pip install lime")
+
+    # 5) PDP/ICE manuel : évite les contraintes de l'API sklearn sur les wrappers/ensembles.
+    try:
+        numeric_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+        ranked = importance.feature.tolist() if importance is not None else numeric_cols
+        top_numeric = [c for c in ranked if c in numeric_cols][:3]
+        if top_numeric:
+            fig, axes = plt.subplots(1, len(top_numeric), figsize=(6 * len(top_numeric), 4), squeeze=False)
+            for ax, col in zip(axes.ravel(), top_numeric):
+                values = np.unique(np.quantile(X[col].dropna(), np.linspace(0.05, 0.95, 20)))
+                if len(values) < 2:
+                    continue
+                curves = []
+                sample = X.iloc[:min(40, len(X))].copy()
+                for value in values:
+                    changed = sample.copy(); changed[col] = value
+                    curves.append(positive_proba(changed))
+                curves = np.asarray(curves)
+                for patient_idx in range(min(15, len(sample))):
+                    ax.plot(values, curves[:, patient_idx], alpha=0.18, linewidth=0.8)
+                ax.plot(values, curves.mean(axis=1), linewidth=2.5, label="PDP moyen")
+                ax.set_xlabel(col); ax.set_ylabel("Probabilité classe 1")
+                ax.set_title(f"PDP / ICE — {col}"); ax.legend()
+            fig.tight_layout(); fig.savefig(XAI_DIR / f"{dataset_name}_pdp_ice.png", dpi=150)
+            plt.close(fig)
+            print(f"PDP/ICE : OK ({top_numeric})")
+        else:
+            print("PDP/ICE : aucune variable numérique exploitable")
+    except Exception as exc:
+        print(f"PDP/ICE ignoré : {exc}")
+
+    print(f"Résultats XAI : {XAI_DIR}")
 
 
 # ==========================================================================
@@ -2467,7 +2585,7 @@ def _global_banner(text):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Unified pipeline: WDBC + WPBC + ISPY2"
+        description="Unified pipeline: WDBC + WPBC + ISPY2 + optional XAI"
     )
     parser.add_argument("--data", default=None, help="WPBC data path")
     parser.add_argument("--ispy2-data", default=None, help="ISPY2 CSV path")
@@ -2478,6 +2596,8 @@ def main():
     parser.add_argument("--only-wpbc", action="store_true")
     parser.add_argument("--only-ispy2", action="store_true")
     parser.add_argument("--show", action="store_true")
+    parser.add_argument("--xai", action="store_true",
+                        help="Run SHAP, LIME, PDP/ICE, permutation importance and trust dashboard")
     args = parser.parse_args()
 
     selected = [args.only_wdbc, args.only_wpbc, args.only_ispy2]
@@ -2487,20 +2607,39 @@ def main():
     use_mlflow = not args.no_mlflow
     if not args.only_wpbc and not args.only_ispy2:
         _global_banner("PIPELINE 1/3 — WDBC (ANN + KNN + Gradient Boosting)")
-        run_wdbc_pipeline()
+        wdbc_result = run_wdbc_pipeline()
+        if args.xai:
+            run_xai(wdbc_result["artifact"], wdbc_result["X_test"],
+                    wdbc_result["y_test"], "wdbc", threshold=0.5)
+        run_fairness_and_robustness(wdbc_result["artifact"], wdbc_result["X_test"],
+                                    wdbc_result["y_test"], "wdbc", threshold=0.5)
 
     if not args.only_wdbc and not args.only_ispy2:
         _global_banner("PIPELINE 2/3 — WPBC")
-        run_pipeline(args.data, fast=args.fast, use_mlflow=use_mlflow,
-                     show=args.show, fast_fs=args.fast_fs)
+        wpbc_state = run_pipeline(args.data, fast=args.fast, use_mlflow=use_mlflow,
+                                  show=args.show, fast_fs=args.fast_fs)
+        if args.xai:
+            wpbc_artifact = joblib.load(MODEL_DIR / "wpbc_recurrence_model.joblib")
+            run_xai(wpbc_artifact, wpbc_state["X_test"], wpbc_state["y_test"],
+                    "wpbc", threshold=RECOMMENDED_THRESHOLD)
+        wpbc_artifact = joblib.load(MODEL_DIR / "wpbc_recurrence_model.joblib")
+        run_fairness_and_robustness(wpbc_artifact, wpbc_state["X_test"],
+                                    wpbc_state["y_test"], "wpbc",
+                                    threshold=RECOMMENDED_THRESHOLD)
 
     if not args.only_wdbc and not args.only_wpbc:
         _global_banner("PIPELINE 3/3 — ISPY2 (pCR CLASSIFICATION)")
-        run_ispy2_pipeline(data_path=args.ispy2_data, fast=args.fast,
-                           use_mlflow=use_mlflow)
+        ispy_result = run_ispy2_pipeline(data_path=args.ispy2_data, fast=args.fast,
+                                         use_mlflow=use_mlflow)
+        if args.xai:
+            ispy_artifact = joblib.load(ISPY2_MODEL_DIR / "ispy2_best_pipeline.joblib")
+            run_xai(ispy_artifact, ispy_result["X_test"], ispy_result["y_test"],
+                    "ispy2", threshold=0.5)
+        run_fairness_and_robustness(ispy_result["model"], ispy_result["X_test"],
+                                    ispy_result["y_test"], "ispy2", threshold=0.5)
 
     print("\n" + "=" * 70)
-    print("SELECTED PIPELINE(S) FINISHED")
+    print("PIPELINE(S) TERMINÉE(S) — Fairness et Robustness exécutées automatiquement; XAI si --xai")
     print("=" * 70)
 
 
